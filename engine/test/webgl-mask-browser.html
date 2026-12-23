@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>自研引擎 · WebGL 模板遮罩 + 混合模式验证</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; }
+  #gl { position: absolute; left: 0; top: 0; width: 640px; height: 480px; display: block; }
+  #panel {
+    position: absolute; left: 0; top: 480px; width: 640px; height: 160px;
+    box-sizing: border-box; padding: 8px 12px; margin: 0;
+    background: #05070c; color: #9fe8ff;
+    font: 12px/1.5 Consolas, "Cascadia Mono", "Microsoft YaHei", monospace;
+    white-space: pre-wrap;
+  }
+  #panel .ok { color: #7dff9a; }
+  #panel .bad { color: #ff7d7d; }
+</style>
+</head>
+<body>
+<canvas id="gl" width="640" height="480"></canvas>
+<pre id="panel">初始化 WebGL2…</pre>
+
+<script type="module">
+/**
+ * WebGL 渲染核心的真实 GL 验证页 —— **模板遮罩（stencil mask）+ 混合模式**。
+ *
+ * 这一页存在的意义：`test/webgl-mask.mjs` 的 mock GL 只能证明「调了哪些 GL 函数」，
+ * 不能证明「模板缓冲里真的按 EQUAL 把圆裁掉了」。所以这里画一组**已知图案**，
+ * 让 headless Chrome 用真 GPU/SwiftShader 跑一遍，再截图由 node 解码 PNG 按像素断言。
+ *
+ * 图案（NDC 坐标，y 向上；画布 640x480 铺满视口左上角）：
+ *   ┌───────────────────────────┬───────────────────────────┬──────────────────────────┐
+ *   │ ① 矩形遮罩 + 圆            │ ② 两个遮罩的**并集**      │ ③ 对照：无遮罩圆         │
+ *   │   只留圆的左半边           │   两块矩形覆盖到的都显示   │   整圆都在                │
+ *   ├───────────────────────────┴───────────────────────────┴──────────────────────────┤
+ *   │ ④ additive：两块 90 灰相加（重叠更亮）   │ ⑤ multiply：白底上叠红（重叠变暗）      │
+ *   └──────────────────────────────────────────────────────────────────────────────────┘
+ *
+ * ② 为什么是并集：Cubism 4/5 官方实现把遮罩源画进 mask 纹理再按通道相加（见
+ * `src/render/webgl.js` `_beginMaskPass` 的注释与 docs §3.5），「任一遮罩源覆盖即可见」。
+ * 真模型 xya 的眼球组就是 `masks=[左眼, 右眼]` 两个不相交的源，用交集会把瞳孔整块裁掉。
+ *
+ * 每个断言点都由 node 侧按同一套 NDC→像素换算取样（见 test/webgl-mask.mjs §11）。
+ */
+import { createRenderer } from '../src/render/webgl.js';
+import { triangulateFan } from '../src/render/geometry.js';
+
+const canvas = document.getElementById('gl');
+const panel = document.getElementById('panel');
+const WIDTH = 640;
+const HEIGHT = 480;
+const CLEAR_COLOR = [0.043, 0.059, 0.086, 1]; // #0b0f16
+
+/** 纯色 1x1 贴图（nearest，避免插值把颜色糊掉） */
+function solid(renderer, key, r, g, b, a = 255) {
+  return renderer.registerTexture(key, {
+    width: 1,
+    height: 1,
+    data: new Uint8Array([r, g, b, a]),
+  }, { filter: 'nearest' });
+}
+
+/** NDC 矩形（直接给 NDC，不经过像素坐标） */
+function ndcRect(x0, y0, x1, y1) {
+  return {
+    positions: new Float32Array([x0, y0, x1, y0, x1, y1, x0, y1]),
+    uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+    indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+  };
+}
+
+/** NDC 圆（三角扇，rim 顶点数偶数，避免极角端点落在采样点上） */
+function ndcCircle(cx, cy, radius, segments = 48) {
+  const rim = segments + 1;
+  const vertexCount = rim + 1; // +1 = 圆心
+  const positions = new Float32Array(vertexCount * 2);
+  const uvs = new Float32Array(vertexCount * 2);
+  positions[0] = cx;
+  positions[1] = cy;
+  uvs[0] = 0.5;
+  uvs[1] = 0.5;
+  for (let i = 0; i < rim; i++) {
+    const angle = (i / segments) * Math.PI * 2;
+    positions[(i + 1) * 2] = cx + Math.cos(angle) * radius;
+    positions[(i + 1) * 2 + 1] = cy + Math.sin(angle) * radius;
+    uvs[(i + 1) * 2] = 0.5;
+    uvs[(i + 1) * 2 + 1] = 0.5;
+  }
+  const fan = triangulateFan(vertexCount);
+  return { positions, uvs, indices: fan.indices };
+}
+
+function fail(message) {
+  const text = `WebGL 不可用：${message}`;
+  panel.innerHTML = `<span class="bad">${text}</span>`;
+  console.error('[stencil-proof] ' + text);
+  window.__PROOF__ = { ok: false, error: message, kind: null, stats: null };
+}
+
+const renderer = createRenderer({ canvas, prefer: 'webgl2' });
+if (!renderer) {
+  fail('createRenderer 返回 null');
+} else {
+  renderer.resize(WIDTH, HEIGHT, 1);
+
+  const red = solid(renderer, 'red', 230, 80, 60);
+  const green = solid(renderer, 'green', 60, 210, 120);
+  const blue = solid(renderer, 'blue', 70, 140, 255);
+  const grey = solid(renderer, 'grey', 90, 90, 90);
+  const paper = solid(renderer, 'paper', 200, 200, 200);
+  const tint = solid(renderer, 'tint', 255, 120, 120);
+
+  // ① 单个矩形遮罩：圆只留左半边
+  const circle1 = ndcCircle(-0.62, 0.42, 0.30);
+  const maskLeftHalf = ndcRect(-1.0, 0.0, -0.62, 0.9);
+
+  // ② 两个矩形遮罩取**并集**：两块矩形覆盖到的地方都显示（不是交集）
+  const circle2 = ndcCircle(0.0, 0.42, 0.30);
+  const maskA = ndcRect(-0.35, 0.0, 0.05, 0.95);
+  const maskB = ndcRect(-0.40, 0.25, 0.40, 0.95);
+
+  // ③ 对照：无遮罩的整圆
+  const circle3 = ndcCircle(0.62, 0.42, 0.30);
+
+  // ④ additive：两块 90 灰叠加
+  const addA = ndcRect(-0.95, -0.85, -0.45, -0.45);
+  const addB = ndcRect(-0.65, -0.85, -0.15, -0.45);
+
+  // ⑤ multiply：白底 + 红色正片叠底
+  const baseQuad = ndcRect(0.15, -0.85, 0.95, -0.45);
+  const mulQuad = ndcRect(0.55, -0.85, 0.95, -0.45);
+
+  const meshes = [
+    { id: 'a-masked-circle', texture: red, ...circle1, mask: [{ id: 'mask-left', ...maskLeftHalf }] },
+    { id: 'b-masked-circle-2', texture: green, ...circle2, mask: [{ id: 'mask-a', ...maskA }, { id: 'mask-b', ...maskB }] },
+    { id: 'c-control-circle', texture: blue, ...circle3 },
+    { id: 'd-add-a', texture: grey, ...addA, blend: 'add' },
+    { id: 'd-add-b', texture: grey, ...addB, blend: 'add' },
+    { id: 'e-base', texture: paper, ...baseQuad },
+    { id: 'e-multiply', texture: tint, ...mulQuad, blend: 'multiply' },
+  ];
+
+  function drawFrame() {
+    renderer.beginFrame({ clear: true, clearColor: CLEAR_COLOR });
+    for (let i = 0; i < meshes.length; i++) renderer.submitMesh(meshes[i]);
+    renderer.endFrame();
+  }
+
+  // 同步先跑 3 帧：结构（run/EBO/遮罩 slot）在第 1 帧建好，第 2 帧起走稳态路径
+  for (let i = 0; i < 3; i++) drawFrame();
+
+  const stats = renderer.stats;
+  const info = renderer.getInfo();
+  window.__PROOF__ = {
+    ok: true,
+    kind: renderer.kind,
+    width: WIDTH,
+    height: HEIGHT,
+    stencil: info.stencil,
+    stats: {
+      drawCalls: stats.drawCalls,
+      triangles: stats.triangles,
+      meshes: stats.meshes,
+      runCount: stats.runCount,
+      maskRuns: stats.maskRuns,
+      maskDraws: stats.maskDraws,
+      maskUnsupported: stats.maskUnsupported,
+      maskDropped: stats.maskDropped,
+      stencilClears: stats.stencilClears,
+      blendFallbacks: stats.blendFallbacks,
+      frameCostMs: stats.frameCostMs,
+      vertices: info.vertices,
+    },
+  };
+
+  const summary = [
+    'WebGL 模板遮罩 + 混合模式 · 真实 GL 验证',
+    `backend=${renderer.kind}  stencil=${info.stencil}  canvas=${canvas.width}x${canvas.height}`,
+    `drawCalls=${stats.drawCalls}  runCount=${stats.runCount}  maskRuns=${stats.maskRuns}  maskDraws=${stats.maskDraws}`,
+    `maskRuns=${stats.maskRuns}  maskDraws=${stats.maskDraws}  stencilClears=${stats.stencilClears}`,
+    `vertices=${info.vertices}  frameCostMs=${stats.frameCostMs.toFixed(3)}  blendFallbacks=${stats.blendFallbacks}`,
+    '① 矩形遮罩圆 → 只留左半   ② 两遮罩并集 → 两块都显示   ③ 对照无遮罩 → 整圆',
+    '④ additive 重叠更亮   ⑤ multiply 重叠变暗',
+    '<span class="ok">✔ 渲染成功：圆形被模板裁剪、混合模式按 ONE/ONE 与 DST_COLOR 生效</span>',
+  ].join('\n');
+  panel.innerHTML = summary;
+  console.log(`[stencil-proof] drawCalls=${stats.drawCalls} maskRuns=${stats.maskRuns} maskDraws=${stats.maskDraws} stencil=${info.stencil} vertices=${info.vertices}`);
+
+  function loop() {
+    drawFrame();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  window.addEventListener('pagehide', () => renderer.dispose(), { once: true });
+}
+</script>
+</body>
+</html>

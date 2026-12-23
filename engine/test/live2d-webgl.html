@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>自研引擎 · Live2D + WebGL 模板遮罩（真模型）</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0f16; overflow: hidden; }
+  #gl { position: absolute; left: 0; top: 0; width: 720px; height: 900px; display: block; }
+  #panel {
+    position: absolute; left: 0; top: 900px; width: 720px; height: 96px;
+    box-sizing: border-box; padding: 8px 12px; margin: 0;
+    background: #05070c; color: #9fe8ff;
+    font: 12px/1.5 Consolas, "Cascadia Mono", "Microsoft YaHei", monospace;
+    white-space: pre-wrap;
+  }
+  #panel .bad { color: #ff7d7d; }
+  #panel .ok { color: #7dff9a; }
+</style>
+</head>
+<body>
+<canvas id="gl" width="720" height="900"></canvas>
+<pre id="panel">加载 Cubism Core / Hiyori…</pre>
+
+<script type="module">
+/**
+ * 真模型 + 真 WebGL 渲染器 + 模板遮罩的浏览器验证页。
+ *
+ * 和 `test/webgl-mask-browser.html`（合成图案）互补：那一页证明「模板裁剪在真实 GL 上成立」，
+ * 这一页证明「真 Cubism Core + 真 Hiyori 的遮罩 drawable（眼窝/嘴内/腮红）真的被渲染器消费」。
+ *
+ * 跑法：
+ *   node test/serve.mjs
+ *   http://127.0.0.1:8787/test/live2d-webgl.html            # 带遮罩（正确）
+ *   http://127.0.0.1:8787/test/live2d-webgl.html?masks=0   # 关闭遮罩（复现"脸部图层错误"）
+ *   # 换模型（只读参考）：?model=/cards/xya/live2d/xya.model3.json
+ *
+ * 页面会把 stats 写进 `window.__PROOF__`，供 `test/webgl-mask.mjs --browser` 断言；
+ * 两页截图在 node 侧逐像素对比，证明遮罩**确实改变了脸部像素**（不是调了个空函数）。
+ */
+import { createRenderer } from '../src/render/webgl.js';
+import {
+  Live2DAdapter,
+  DEFAULT_CORE_PATH,
+  DEFAULT_MODEL_PATH,
+} from '../src/adapters/live2d.js';
+
+const canvas = document.getElementById('gl');
+const panel = document.getElementById('panel');
+const WIDTH = 720;
+const HEIGHT = 900;
+const params = new URLSearchParams(location.search);
+const MASKS_ON = params.get('masks') !== '0';
+const MOUTH = Number(params.get('mouth') || '0.6');
+// 眼睛闭合程度：Hiyori 的 8 个带遮罩 drawable（ArtMesh9~16）被 ArtMesh36/37 裁切，
+// 睁眼时它们完全在遮罩内（看不出差别），**闭眼/眯眼**时才会溢出遮罩 —— 那正是脸错的现场。
+const EYE = Number(params.get('eye') || '1');
+// 模型可换（默认 Hiyori 夹具；?model= 可指向 /cards/xya/live2d/xya.model3.json）
+const MODEL3 = params.get('model') || DEFAULT_MODEL_PATH;
+const BASE_DIR = params.get('base') || undefined;
+const CLEAR = [0.043, 0.059, 0.086, 1]; // #0b0f16
+
+function fail(message) {
+  panel.innerHTML = `<span class="bad">启动失败：${message}</span>`;
+  console.error('[live2d-webgl] ' + message);
+  window.__PROOF__ = { ok: false, error: String(message), kind: null, stencil: null, stats: null };
+}
+
+async function boot() {
+  // 顺序很重要：同一个 canvas 先给 WebGL 渲染器，再让适配器用 allowNo2d 走 submit-only
+  const renderer = createRenderer({ canvas, prefer: 'webgl2' });
+  if (!renderer) { fail('createRenderer 返回 null（没有 WebGL）'); return; }
+  renderer.resize(WIDTH, HEIGHT, 1);
+
+  const adapter = new Live2DAdapter({
+    zoom: 1,
+    ignoreMasks: !MASKS_ON, // ?masks=0 → 复现"没有模板遮罩"的错误画面
+    // 只映射口型/眨眼（丢掉默认映射里的呼吸与情绪）：呼吸是**时间驱动**的，
+    // 会让画面随帧数轻微变化，两张截图就没法逐像素对比了。这里是"同一姿态 A/B 对比"。
+    params: [
+      { from: 'mouthOpen', to: 'ParamMouthOpenY', mode: 'unit' },
+      { from: 'eyeBlink', to: 'ParamEyeLOpen', mode: 'unit' },
+      { from: 'eyeBlink', to: 'ParamEyeROpen', mode: 'unit' },
+    ],
+  });
+  await adapter.init({ canvas, width: WIDTH, height: HEIGHT, dpr: 1, allowNo2d: true });
+  await adapter.load(BASE_DIR
+    ? { corePath: DEFAULT_CORE_PATH, model3Path: MODEL3, baseDir: BASE_DIR }
+    : { corePath: DEFAULT_CORE_PATH, model3Path: MODEL3 });
+
+  const pose = { mouthOpen: MOUTH, eyeBlink: EYE };
+
+  function drawFrame() {
+    adapter.update(16, pose);
+    adapter.submitMesh(renderer); // 内部：beginFrame → 逐 drawable submitMesh（含 mask）→ endFrame
+  }
+
+  // 同步跑 90 帧：第 1 帧建静态缓存/纹理/slot，参数平滑在 ~90 帧后收敛到 8bit 精度以内
+  // （rAF 里继续画同样的姿态，截图取到的就是一帧"静止"的画面，可稳定逐像素对比）
+  for (let i = 0; i < 90; i++) drawFrame();
+
+  const stats = renderer.stats;
+  const renderStats = adapter.renderStats;
+  const info = renderer.getInfo();
+  window.__PROOF__ = {
+    ok: true,
+    kind: renderer.kind,
+    stencil: info.stencil,
+    masksOn: MASKS_ON,
+    mouth: MOUTH,
+    eye: EYE,
+    drawables: adapter.drawableCount,
+    stats: {
+      drawCalls: stats.drawCalls,
+      runCount: stats.runCount,
+      maskRuns: stats.maskRuns,
+      maskDraws: stats.maskDraws,
+      maskDropped: stats.maskDropped,
+      maskUnsupported: stats.maskUnsupported,
+      maskInverted: stats.maskInverted,
+      stencilClears: stats.stencilClears,
+      positionUploads: stats.positionUploads,
+      vertices: info.vertices,
+      frameCostMs: stats.frameCostMs,
+    },
+    renderStats: {
+      drawn: renderStats.drawn,
+      masked: renderStats.masked,
+      skippedMasked: renderStats.skippedMasked,
+      maskInverted: renderStats.maskInverted,
+      triangles: renderStats.triangles,
+    },
+  };
+
+  panel.innerHTML = [
+    `Live2D + WebGL 模板遮罩 · ${MASKS_ON ? '遮罩开启（正确）' : '遮罩关闭（复现错误）'}`,
+    `backend=${renderer.kind}  stencil=${info.stencil}  drawables=${adapter.drawableCount}`,
+    `drawCalls=${stats.drawCalls}  runCount=${stats.runCount}  maskRuns=${stats.maskRuns}  maskDraws=${stats.maskDraws}  stencilClears=${stats.stencilClears}`,
+    `adapter: drawn=${renderStats.drawn} masked=${renderStats.masked} skippedMasked=${renderStats.skippedMasked} triangles=${renderStats.triangles}`,
+    `<span class="${MASKS_ON ? 'ok' : 'bad'}">${MASKS_ON ? '✔ 眼窝/嘴内/腮红由 stencil 裁切' : '✘ 去掉遮罩 → 这些图层整块溢出（对比截图应能看到差异）'}</span>`,
+  ].join('\n');
+  console.log(`[live2d-webgl] masks=${MASKS_ON} drawCalls=${stats.drawCalls} maskRuns=${stats.maskRuns} maskDraws=${stats.maskDraws} masked=${renderStats.masked}`);
+
+  function loop() {
+    drawFrame();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+  window.addEventListener('pagehide', () => {
+    try { renderer.dispose(); } catch { /* ignore */ }
+    try { adapter.dispose(); } catch { /* ignore */ }
+  }, { once: true });
+}
+
+boot().catch((error) => fail(error && error.message ? error.message : error));
+</script>
+</body>
+</html>

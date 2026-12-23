@@ -1,0 +1,6 @@
+{
+  "name": "libllama_ohos.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "llama.cpp for HarmonyOS (self-built NAPI binding)"
+}

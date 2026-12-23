@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>自研引擎 · bundle 加载自检</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: #0e1220; color: #e8ecf5;
+    font: 14px/1.6 -apple-system, "HarmonyOS Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+    padding: 16px; max-width: 720px; margin: 0 auto;
+  }
+  h1 { font-size: 17px; margin: 0 0 4px; font-weight: 600; }
+  .sub { margin: 0 0 14px; color: #8b97ad; font-size: 12px; }
+  .hud { border: 1px solid #222c44; border-radius: 10px; overflow: hidden; background: #121a2c; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; border-top: 1px solid #1b2438; }
+  .row:first-child { border-top: 0; }
+  .row span { color: #8b97ad; }
+  .row strong { font-weight: 600; text-align: right; word-break: break-all; }
+  .ok { color: #4ade80; } .bad { color: #f87171; } .warn { color: #fbbf24; }
+  .stage-wrap { margin: 14px 0; display: flex; justify-content: center; }
+  canvas { border-radius: 10px; border: 1px solid #222c44; display: block; background: #0e1220; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 8px; border-top: 1px solid #1b2438; vertical-align: top; }
+  th { color: #8b97ad; font-weight: 500; border-top: 0; }
+  td.pass { color: #4ade80; white-space: nowrap; }
+  td.fail { color: #f87171; white-space: nowrap; }
+  td.detail { color: #9aa6bd; word-break: break-all; }
+  button {
+    margin-top: 14px; width: 100%; padding: 10px; border-radius: 9px; cursor: pointer;
+    background: #1d2a45; color: #cfe0ff; border: 1px solid #2b3a5c; font-size: 14px;
+  }
+  button:active { background: #26365a; }
+  details { margin-top: 14px; }
+  summary { color: #8b97ad; font-size: 12.5px; cursor: pointer; }
+  pre { margin: 8px 0 0; padding: 10px; background: #0b1020; border: 1px solid #1b2438;
+        border-radius: 8px; font-size: 11.5px; color: #9fd3ff; white-space: pre-wrap; word-break: break-all; }
+  .note { color: #6b7794; font-size: 12px; margin-top: 14px; }
+</style>
+<!--
+  错误钩子必须排在 bundle 之前：bundle 自身「加载失败 / 语法错误」也要能被记录下来，
+  否则页面只会安静地白屏，验证脚本无从判断到底哪一步挂了。
+-->
+<script>
+  window.__ZIYAN_TEST__ = { errors: [], startedAt: Date.now() };
+  (function () {
+    var T = window.__ZIYAN_TEST__;
+    window.addEventListener('error', function (event) {
+      var el = event && event.target;
+      if (el && el.tagName === 'SCRIPT') {
+        T.errors.push('script 加载失败：' + (el.src || '(无 src)'));
+        return;
+      }
+      T.errors.push('error: ' + (event && event.message ? event.message : 'unknown'));
+    }, true);
+    window.addEventListener('unhandledrejection', function (event) {
+      var reason = event && event.reason;
+      T.errors.push('unhandledrejection: ' + (reason && reason.message ? reason.message : String(reason)));
+    });
+  })();
+</script>
+<script src="./engine.bundle.js"></script>
+</head>
+<body>
+<h1>自研引擎 · bundle 加载自检</h1>
+<p class="sub">rawfile/web/engine-test.html — 只验证「bundle 能加载、WebGL 能出图」，不加载任何角色资产</p>
+
+<section class="hud">
+  <div class="row"><span>引擎版本 VERSION</span><strong id="hud-version">—</strong></div>
+  <div class="row"><span>渲染后端</span><strong id="hud-backend">—</strong></div>
+  <div class="row"><span>本帧三角形 / drawCall</span><strong id="hud-stats">—</strong></div>
+  <div class="row"><span>画布像素校验</span><strong id="hud-pixels">—</strong></div>
+  <div class="row"><span>JS 错误</span><strong id="hud-errors">—</strong></div>
+  <div class="row"><span>结论</span><strong id="hud-verdict">检测中…</strong></div>
+</section>
+
+<section class="stage-wrap">
+  <canvas id="stage" width="320" height="260"></canvas>
+</section>
+
+<table>
+  <tr><th>检查项</th><th>结果</th><th>详情</th></tr>
+  <tbody id="check-rows"></tbody>
+</table>
+
+<button id="again" type="button">再跑一遍自检</button>
+
+<details>
+  <summary>机器可读结果（_tools/verify-engine-bundle.ps1 读这一段）</summary>
+  <pre id="engine-result">{}</pre>
+</details>
+
+<p class="note">
+  Live2D 运行时（Cubism Core）由用户自备，本项目不分发 Cubism Core。<br>
+  本页不加载任何第三方角色资产，只画一个纯色三角形来证明渲染链路通。
+</p>
+
+<script>
+(function () {
+  'use strict';
+
+  var W = 320;          // 逻辑宽（CSS px）
+  var H = 260;          // 逻辑高（CSS px）
+  var BG = [0.055, 0.07, 0.11, 1];
+  var TRI_RGB = [255, 159, 67, 255];   // 三角形颜色（1x1 纯色贴图）
+
+  var T = window.__ZIYAN_TEST__ || (window.__ZIYAN_TEST__ = { errors: [] });
+  var canvas = document.getElementById('stage');
+  var state = { renderer: null, version: null, backend: 'none', at: '' };
+
+  /* ── 小工具 ────────────────────────────────────────────────────────────── */
+
+  function check(list, name, passed, detail) {
+    list.push({ name: name, pass: !!passed, detail: detail === undefined ? '' : String(detail) });
+    return !!passed;
+  }
+
+  // 把 JSON 里的 < > & 换成 \u 转义：--dump-dom 序列化 DOM 时不会把这些字符变成实体，
+  // 验证侧正则才抓得干净（\uXXXX 仍是合法 JSON 转义，JSON.parse 后内容不变）。
+  function toJsonText(value) {
+    return JSON.stringify(value)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026');
+  }
+
+  function setText(id, text, cls) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = text;
+    el.className = cls || '';
+  }
+
+  /* ── 帧绘制 ───────────────────────────────────────────────────────────── */
+
+  function drawFrame(renderer, tri, ndc) {
+    renderer.beginFrame({ clearColor: BG });
+    var accepted = renderer.submitMesh({
+      id: 'probe-triangle',
+      texture: 'probe',
+      positions: ndc,
+      uvs: tri.uvs,
+      indices: tri.indices,
+      opacity: 1
+    });
+    var stats = renderer.endFrame();
+    return { accepted: accepted, stats: stats };
+  }
+
+  function countPixels(gl, width, height) {
+    var px = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    var bgR = Math.round(BG[0] * 255);
+    var bgG = Math.round(BG[1] * 255);
+    var bgB = Math.round(BG[2] * 255);
+    var nonBg = 0;
+    var trianglePixels = 0;
+    for (var i = 0; i < px.length; i += 4) {
+      var r = px[i];
+      var g = px[i + 1];
+      var b = px[i + 2];
+      var a = px[i + 3];
+      if (a > 8 && (Math.abs(r - bgR) > 8 || Math.abs(g - bgG) > 8 || Math.abs(b - bgB) > 8)) {
+        nonBg++;
+        if (Math.abs(r - TRI_RGB[0]) < 12 && Math.abs(g - TRI_RGB[1]) < 12 && Math.abs(b - TRI_RGB[2]) < 12) {
+          trianglePixels++;
+        }
+      }
+    }
+    return { total: width * height, nonBg: nonBg, trianglePixels: trianglePixels, bytes: px.length };
+  }
+
+  // 没有 WebGL 时的兜底：用 2D 画同一个三角形，至少让人看见「页面本身是活的」。
+  // 结论仍然算失败 —— 后端没起来就是没起来，不能靠兜底糊弄过去。
+  function drawFallbackCanvas() {
+    canvas.width = W;
+    canvas.height = H;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return '连 2d context 都拿不到';
+    ctx.fillStyle = 'rgb(' + [Math.round(BG[0] * 255), Math.round(BG[1] * 255), Math.round(BG[2] * 255)].join(',') + ')';
+    ctx.fillRect(0, 0, W, H);
+    ctx.beginPath();
+    ctx.moveTo(40, 220);
+    ctx.lineTo(160, 40);
+    ctx.lineTo(280, 220);
+    ctx.closePath();
+    ctx.fillStyle = 'rgb(' + TRI_RGB.slice(0, 3).join(',') + ')';
+    ctx.fill();
+    return '已用 Canvas2D 兜底绘制';
+  }
+
+  /* ── 主流程 ───────────────────────────────────────────────────────────── */
+
+  function run() {
+    var checks = [];
+    var Z = window.ZiYanEngine;
+
+    // 0) 释放上一轮
+    if (state.renderer) {
+      try { state.renderer.dispose(); } catch (e) { /* 忽略 */ }
+      state.renderer = null;
+    }
+    // 注意：不清空 T.errors —— 加载期（bundle 解析/加载失败）的错误必须一直算数，
+    // 清了就等于给「白屏」发一张通行证。
+
+    // 1) 全局对象 / 版本 / API
+    check(checks, 'window.ZiYanEngine 存在', !!Z && typeof Z === 'object', Z ? 'typeof = object' : '缺失（bundle 没加载上？看控制台）');
+    state.version = (Z && typeof Z.VERSION === 'string') ? Z.VERSION : null;
+    check(checks, 'VERSION 可读', !!state.version, state.version || '缺失');
+
+    var API = ['createEngine', 'ParameterBus', 'Engine', 'createRenderer',
+      'ImageAdapter', 'SpineAdapter', 'InochiAdapter', 'Live2DAdapter', 'GltfAdapter'];
+    var missing = Z ? API.filter(function (k) { return !(k in Z); }) : API.slice();
+    check(checks, '约定 API 齐全（9 项 + VERSION）', missing.length === 0,
+      missing.length ? '缺：' + missing.join(', ') : '全部存在');
+
+    // 2) ParameterBus
+    var busDetail = '';
+    var busOk = false;
+    if (Z && typeof Z.ParameterBus === 'function') {
+      try {
+        var bus = new Z.ParameterBus();
+        bus.set('mouthOpen', 7);
+        var hi = bus.get('mouthOpen');
+        bus.set('mouthOpen', -7);
+        var lo = bus.get('mouthOpen');
+        bus.setMany({ eyeBlink: 0.5, mood: 'happy' });
+        var snap = bus.snapshot();
+        busOk = hi === 1 && lo === 0 && snap.eyeBlink === 0.5 && snap.mood === 'happy';
+        busDetail = 'clamp → ' + hi + ' / ' + lo + '；snapshot.eyeBlink=' + snap.eyeBlink + ' mood=' + snap.mood;
+      } catch (e) { busDetail = '抛错：' + e.message; }
+    } else {
+      busDetail = 'ZiYanEngine.ParameterBus 不可用';
+    }
+    check(checks, 'ParameterBus：clamp + setMany + snapshot', busOk, busDetail);
+
+    // 3) Engine 帧循环（手动 tick，不需要 rAF）
+    var loopDetail = '';
+    var loopOk = false;
+    if (Z && typeof Z.createEngine === 'function') {
+      try {
+        var calls = 0;
+        var stub = {
+          name: 'stub',
+          init: function () {},
+          load: function () {},
+          update: function () { calls++; },
+          render: function () { calls++; },
+          resize: function () {},
+          dispose: function () {},
+          getInfo: function () { return { name: 'stub', loaded: true }; }
+        };
+        var engine = Z.createEngine({ adapter: stub });
+        for (var f = 1; f <= 4; f++) engine.tick(f * 16);
+        loopOk = calls === 8 && engine.stats.frames === 4;
+        loopDetail = 'update+render=' + calls + ' 次；stats.frames=' + engine.stats.frames + '；overBudget=' + engine.stats.overBudget;
+      } catch (e) { loopDetail = '抛错：' + e.message; }
+    } else {
+      loopDetail = 'ZiYanEngine.createEngine 不可用';
+    }
+    check(checks, 'Engine 帧循环（无头 tick 4 帧）', loopOk, loopDetail);
+
+    // 4) WebGL 后端
+    canvas.width = Math.round(W);
+    canvas.height = Math.round(H);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    var renderer = null;
+    var backendDetail = '';
+    if (Z && typeof Z.createRenderer === 'function') {
+      try {
+        renderer = Z.createRenderer({ canvas: canvas });
+        if (renderer) {
+          state.backend = renderer.kind === 'webgl2' ? 'webgl2' : 'webgl1';
+          var info = renderer.getInfo();
+          backendDetail = 'kind=' + renderer.kind + ' 容量=' + info.vertexCapacity + ' 顶点；maxVertices=' + info.maxVertices;
+        } else {
+          state.backend = 'canvas2d-fallback';
+          backendDetail = 'createRenderer 返回 null（无 WebGL 上下文）→ ' + drawFallbackCanvas();
+        }
+      } catch (e) {
+        state.backend = 'canvas2d-fallback';
+        backendDetail = 'createRenderer 抛错：' + e.message;
+      }
+    } else {
+      state.backend = 'none';
+      backendDetail = 'ZiYanEngine.createRenderer 不可用';
+    }
+    check(checks, 'createRenderer 拿到 WebGL 后端', state.backend === 'webgl2' || state.backend === 'webgl1', backendDetail);
+
+    // 5) geometry
+    var tri = null;
+    var ndc = null;
+    var geoDetail = '';
+    var geoOk = false;
+    if (Z && Z.geometry) {
+      try {
+        tri = Z.geometry.makeTriangle(40, 220, 160, 40, 280, 220);
+        ndc = Z.geometry.transformToNDC(tri.positions, W, H);
+        var validation = Z.geometry.validateMeshInput({ positions: ndc, uvs: tri.uvs, indices: tri.indices });
+        geoOk = !!ndc && validation.ok && validation.triangles === 1;
+        geoDetail = 'NDC=' + Array.prototype.map.call(ndc, function (n) { return n.toFixed(2); }).join(',') +
+          '；顶点=' + validation.vertexCount + ' 三角形=' + validation.triangles;
+      } catch (e) { geoDetail = '抛错：' + e.message; }
+    } else {
+      geoDetail = 'ZiYanEngine.geometry 不可用';
+    }
+    check(checks, 'geometry：makeTriangle → transformToNDC → validateMeshInput', geoOk, geoDetail);
+
+    // 6) 画一帧 + 像素校验
+    var stats = null;
+    var pixelResult = null;
+    var frameDetail = '';
+    var frameOk = false;
+    var pixelOk = false;
+    if (renderer) {
+      try {
+        renderer.resize(W, H, 1);
+        var tex = renderer.registerTexture('probe', { width: 1, height: 1, data: new Uint8Array(TRI_RGB) });
+        if (!tex) throw new Error('registerTexture 返回 null');
+        var draw = drawFrame(renderer, tri, ndc);
+        stats = draw.stats;
+        frameOk = draw.accepted === true && stats.triangles === 1 && stats.drawCalls === 1;
+        frameDetail = 'submitMesh=' + draw.accepted + '；triangles=' + stats.triangles +
+          ' drawCalls=' + stats.drawCalls + ' runCount=' + stats.runCount +
+          ' rejected=' + stats.rejected + ' culled=' + stats.culled;
+        // 引擎热路径刻意不做 readPixels（会强制 flush，TBDR 上很贵）。
+        // 这里是一次性自检，画完立刻读回，属于「验证」而不是「每帧」。
+        var gl = renderer.gl;
+        if (!gl || typeof gl.readPixels !== 'function') throw new Error('renderer.gl 不可用，无法读回像素');
+        pixelResult = countPixels(gl, canvas.width, canvas.height);
+        pixelOk = pixelResult.trianglePixels > 1000;
+        frameDetail += '；像素：非背景=' + pixelResult.nonBg + ' 三角形色=' + pixelResult.trianglePixels + ' / ' + pixelResult.total;
+      } catch (e) {
+        frameDetail = '抛错：' + e.message;
+      }
+    } else {
+      frameDetail = '没有 WebGL 渲染器，跳过';
+    }
+    check(checks, '画一帧三角形（submitMesh → endFrame）', frameOk, frameDetail);
+    check(checks, 'canvas 有真实像素输出', pixelOk,
+      pixelResult ? ('三角形色像素 ' + pixelResult.trianglePixels + ' 个 / 共 ' + pixelResult.total + ' 像素')
+        : '无法读回像素');
+
+    // 7) 全程无 JS 错误
+    var errors = T.errors.slice(0);
+    check(checks, '无 JS 错误（含 bundle 加载期）', errors.length === 0,
+      errors.length ? errors.join(' | ') : '0 条');
+
+    /* ── 渲染 HUD + 机器可读结果 ───────────────────────────────────────── */
+
+    var allPass = checks.every(function (c) { return c.pass; });
+    var failed = checks.filter(function (c) { return !c.pass; });
+
+    setText('hud-version', state.version || '—', state.version ? 'ok' : 'bad');
+    setText('hud-backend', state.backend === 'webgl2' || state.backend === 'webgl1' ? state.backend : state.backend,
+      state.backend === 'webgl2' || state.backend === 'webgl1' ? 'ok' : 'bad');
+    setText('hud-stats', stats ? (stats.triangles + ' / ' + stats.drawCalls) : '—', frameOk ? 'ok' : 'bad');
+    setText('hud-pixels', pixelResult ? (pixelResult.trianglePixels + ' 个三角形色像素') : '—', pixelOk ? 'ok' : 'bad');
+    setText('hud-errors', errors.length + ' 条', errors.length ? 'bad' : 'ok');
+    setText('hud-verdict', allPass ? 'PASS（全部 ' + checks.length + ' 项通过）' : 'FAIL（' + failed.length + ' 项未通过）',
+      allPass ? 'ok' : 'bad');
+
+    var tbody = document.getElementById('check-rows');
+    tbody.textContent = '';
+    for (var i = 0; i < checks.length; i++) {
+      var c = checks[i];
+      var tr = document.createElement('tr');
+      var td1 = document.createElement('td');
+      td1.textContent = c.name;
+      var td2 = document.createElement('td');
+      td2.textContent = c.pass ? 'PASS' : 'FAIL';
+      td2.className = c.pass ? 'pass' : 'fail';
+      var td3 = document.createElement('td');
+      td3.textContent = c.detail;
+      td3.className = 'detail';
+      tr.appendChild(td1);
+      tr.appendChild(td2);
+      tr.appendChild(td3);
+      tbody.appendChild(tr);
+    }
+
+    state.at = new Date().toISOString();
+    var result = {
+      ok: allPass,
+      passed: checks.filter(function (c) { return c.pass; }).length,
+      total: checks.length,
+      version: state.version,
+      backend: state.backend,
+      triangles: stats ? stats.triangles : 0,
+      drawCalls: stats ? stats.drawCalls : 0,
+      canvas: canvas.width + 'x' + canvas.height,
+      pixels: pixelResult || { total: 0, nonBg: 0, trianglePixels: 0 },
+      bundleInjectedAt: (Z && Z.meta && Z.meta.injectedAt) ? Z.meta.injectedAt : null,
+      bundleModules: (Z && Z.meta && typeof Z.meta.moduleCount === 'number') ? Z.meta.moduleCount : null,
+      errors: errors,
+      checks: checks,
+      at: state.at
+    };
+
+    var pre = document.getElementById('engine-result');
+    pre.textContent = toJsonText(result);
+    T.result = result;
+    document.title = (allPass ? 'PASS · ' : 'FAIL · ') + 'ZiYanEngine ' + (state.version || '?') + ' · ' + state.backend;
+    state.renderer = renderer;
+    return result;
+  }
+
+  document.getElementById('again').addEventListener('click', function () { run(); });
+  window.__engineTest = { run: run, result: function () { return T.result; } };
+  run();
+})();
+</script>
+</body>
+</html>

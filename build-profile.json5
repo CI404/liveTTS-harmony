@@ -1,0 +1,62 @@
+{
+  "app": {
+    // 签名：仓库不提供 signingConfigs（不含证书/密码）。
+    // 在 DevEco Studio 里用自动签名或自备证书配置，或按 README 使用 _tools/build.ps1 + 环境变量 LIVETTS_KEY_PWD。
+    "products": [
+      {
+        "name": "default",
+        "compatibleSdkVersion": "26.0.0",
+        "targetSdkVersion": "26.0.0",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            // hllama 是字节码 HAR，必须开这个才能被引用
+            "useNormalizedOHMUrl": true
+          }
+        }
+      },
+      {
+        // 联网版（GitHub / 侧载单独分发，不进商店）：与默认产品同一套代码，
+        // 由 entry 的 cloud target + 构建时切换 module.json5 启用网络权限。
+        // 构建：.\_tools\build.ps1 -NoInstall -Flavor cloud（见 docs/BUILD_FLAVOR.md）
+        "name": "cloud",
+        "compatibleSdkVersion": "26.0.0",
+        "targetSdkVersion": "26.0.0",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug",
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        },
+        {
+          "name": "cloud",
+          "applyToProducts": [
+            "cloud"
+          ]
+        }
+      ]
+    }
+  ]
+}

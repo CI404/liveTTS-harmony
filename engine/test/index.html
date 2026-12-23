@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>自研引擎 · StaticAdapter 测试台</title>
+  <style>
+    :root {
+      --bg: #090b14;
+      --panel: rgba(17, 22, 40, 0.78);
+      --panel-line: rgba(255, 255, 255, 0.08);
+      --text: #e9edfb;
+      --muted: #8a94b4;
+      --amber: #ffcf6e;
+      --coral: #ff8d74;
+      --teal: #6fe3c9;
+      --mono: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body { margin: 0; }
+
+    body {
+      min-height: 100vh;
+      color: var(--text);
+      font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(900px 520px at 18% -10%, rgba(96, 122, 255, 0.16), transparent 60%),
+        radial-gradient(700px 460px at 100% 0%, rgba(255, 141, 116, 0.1), transparent 55%),
+        var(--bg);
+    }
+
+    .app {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 22px 20px 42px;
+    }
+
+    /* ── 顶栏 ── */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 22px;
+    }
+
+    .brand { display: flex; align-items: center; gap: 14px; }
+
+    .logo {
+      width: 44px;
+      height: 44px;
+      display: grid;
+      place-items: center;
+      border-radius: 14px;
+      font-size: 22px;
+      color: #12182b;
+      background: linear-gradient(135deg, var(--amber), var(--coral));
+      box-shadow: 0 8px 26px rgba(255, 160, 90, 0.28);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      letter-spacing: 0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .tag {
+      font: 11px/1 var(--mono);
+      color: var(--amber);
+      border: 1px solid rgba(255, 207, 110, 0.4);
+      border-radius: 999px;
+      padding: 4px 7px;
+      letter-spacing: 0.06em;
+    }
+
+    .brand p { margin: 5px 0 0; font-size: 12px; color: var(--muted); }
+
+    .hud { display: flex; flex-wrap: wrap; gap: 8px; }
+
+    .metric {
+      min-width: 92px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid var(--panel-line);
+    }
+
+    .metric span {
+      display: block;
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    .metric b {
+      display: block;
+      margin-top: 3px;
+      font: 600 17px/1.1 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--teal);
+    }
+
+    .metric b.warn { color: var(--coral); }
+
+    /* ── 主区 ── */
+    main {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 320px;
+      gap: 22px;
+      align-items: start;
+    }
+
+    .stage-wrap { min-width: 0; }
+
+    .stage {
+      padding: 12px;
+      border-radius: 24px;
+      border: 1px solid var(--panel-line);
+      background:
+        radial-gradient(circle at 50% 28%, rgba(84, 110, 230, 0.16), rgba(8, 10, 20, 0.9) 62%);
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+    }
+
+    canvas {
+      display: block;
+      margin: 0 auto;
+      border-radius: 16px;
+      background: #0a0d18;
+      cursor: crosshair;
+      touch-action: none;
+    }
+
+    .tip {
+      margin: 10px 2px 0;
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    /* ── 控制面板 ── */
+    .panel {
+      padding: 20px;
+      border-radius: 22px;
+      background: var(--panel);
+      border: 1px solid var(--panel-line);
+      backdrop-filter: blur(14px);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+    }
+
+    .panel h2 { margin: 0; font-size: 15px; letter-spacing: 0.03em; }
+    .panel-sub { margin: 6px 0 4px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+
+    .ctrl { display: block; margin-top: 17px; }
+
+    .ctrl-head {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      margin-bottom: 7px;
+    }
+
+    .ctrl-head b { font: 600 12.5px/1 var(--mono); color: #d6ddf5; }
+    .ctrl-head i { font-style: normal; font-size: 11px; color: var(--muted); flex: 1; }
+
+    .ctrl-head output {
+      font: 600 13px/1 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--amber);
+    }
+
+    input[type="range"] {
+      width: 100%;
+      height: 5px;
+      margin: 2px 0;
+      border-radius: 999px;
+      appearance: none;
+      background: linear-gradient(90deg, rgba(111, 227, 201, 0.75), rgba(255, 207, 110, 0.75));
+      outline: none;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff8e8;
+      border: 2px solid #12182b;
+      box-shadow: 0 0 0 3px rgba(255, 207, 110, 0.22);
+      cursor: grab;
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff8e8;
+      border: 2px solid #12182b;
+      cursor: grab;
+    }
+
+    select {
+      width: 100%;
+      padding: 9px 10px;
+      font: 13px system-ui, "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: #121729;
+      border: 1px solid var(--panel-line);
+      border-radius: 10px;
+      outline: none;
+    }
+
+    select:focus-visible, input[type="range"]:focus-visible {
+      box-shadow: 0 0 0 3px rgba(111, 227, 201, 0.25);
+    }
+
+    .speak-btn {
+      width: 100%;
+      margin-top: 22px;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      border: 0;
+      border-radius: 13px;
+      font: 600 14px system-ui, "Microsoft YaHei", sans-serif;
+      color: #14182a;
+      background: linear-gradient(135deg, var(--amber), var(--coral));
+      box-shadow: 0 10px 26px rgba(255, 150, 90, 0.25);
+      cursor: pointer;
+      transition: transform 0.15s ease, filter 0.15s ease;
+    }
+
+    .speak-btn:hover { transform: translateY(-1px); filter: brightness(1.05); }
+    .speak-btn:active { transform: translateY(0); }
+
+    .speak-btn .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #14182a;
+      opacity: 0.55;
+    }
+
+    .speak-btn.on {
+      color: #eafff8;
+      background: linear-gradient(135deg, #2f8f7c, #3fbfa3);
+      box-shadow: 0 10px 30px rgba(79, 210, 178, 0.3);
+    }
+
+    .speak-btn.on .dot {
+      background: #eafff8;
+      opacity: 1;
+      animation: pulse 0.9s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.55); opacity: 0.55; }
+    }
+
+    .readout {
+      margin-top: 20px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: rgba(0, 0, 0, 0.25);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    .readout h3 {
+      margin: 0 0 8px;
+      font: 600 10.5px/1 var(--mono);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .readout div {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 3px 0;
+      font: 12px/1.4 var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .readout span { color: var(--muted); }
+    .readout b { color: var(--teal); font-weight: 600; }
+
+    .meta {
+      margin: 14px 0 0;
+      font: 11px/1.5 var(--mono);
+      color: var(--muted);
+    }
+
+    .error {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      display: grid;
+      place-items: center;
+      padding: 30px;
+      background: rgba(6, 8, 15, 0.92);
+      color: #ffb4a4;
+      font: 13px/1.7 var(--mono);
+      white-space: pre-wrap;
+      text-align: left;
+    }
+
+    .error[hidden] { display: none; }
+
+    @media (max-width: 900px) {
+      main { grid-template-columns: minmax(0, 1fr); }
+      .panel { order: 2; }
+      .hud { width: 100%; }
+      .metric { flex: 1 1 86px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">◈</div>
+        <div>
+          <h1>自研引擎 <span class="tag">M1</span></h1>
+          <p>StaticAdapter · 纯程序化 Canvas2D 角色 · 零外部图片 / 零依赖</p>
+        </div>
+      </div>
+      <div class="hud" aria-label="运行统计">
+        <div class="metric"><span>FPS</span><b id="hud-fps">—</b></div>
+        <div class="metric"><span>超预算帧</span><b id="hud-over" class="warn">0</b></div>
+        <div class="metric"><span>总帧数</span><b id="hud-frames">0</b></div>
+        <div class="metric"><span>平均帧耗时</span><b id="hud-avg">—</b></div>
+        <div class="metric"><span>适配器</span><b id="hud-adapter">static</b></div>
+      </div>
+    </header>
+
+    <main>
+      <section class="stage-wrap">
+        <div class="stage">
+          <canvas id="stage" aria-label="程序化示例角色（头 / 双眼 / 嘴 / 身体）"></canvas>
+        </div>
+        <p class="tip">在画布内移动鼠标可驱动视线；自动眨眼由引擎每 2.5~5.5s 调度一次（滑块会被眨眼短暂接管）。</p>
+      </section>
+
+      <aside class="panel">
+        <h2>参数总线</h2>
+        <p class="panel-sub">滑块/下拉直接写入 ParameterBus；适配器每帧只读快照。</p>
+
+        <label class="ctrl" for="mouthOpen">
+          <span class="ctrl-head"><b>mouthOpen</b><i>口型开合</i><output id="out-mouthOpen">0.00</output></span>
+          <input id="mouthOpen" type="range" min="0" max="1" step="0.01" value="0">
+        </label>
+
+        <label class="ctrl" for="eyeBlink">
+          <span class="ctrl-head"><b>eyeBlink</b><i>睁眼程度（1=睁 / 0=闭）</i><output id="out-eyeBlink">1.00</output></span>
+          <input id="eyeBlink" type="range" min="0" max="1" step="0.01" value="1">
+        </label>
+
+        <label class="ctrl" for="lookX">
+          <span class="ctrl-head"><b>lookX</b><i>视线左右</i><output id="out-lookX">0.00</output></span>
+          <input id="lookX" type="range" min="-1" max="1" step="0.01" value="0">
+        </label>
+
+        <label class="ctrl" for="lookY">
+          <span class="ctrl-head"><b>lookY</b><i>视线上下</i><output id="out-lookY">0.00</output></span>
+          <input id="lookY" type="range" min="-1" max="1" step="0.01" value="0">
+        </label>
+
+        <label class="ctrl" for="mood">
+          <span class="ctrl-head"><b>mood</b><i>情绪（眉/嘴形）</i><output id="out-mood">neutral</output></span>
+          <select id="mood"></select>
+        </label>
+
+        <button id="speak" class="speak-btn" type="button" aria-pressed="false">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="speak-label">模拟说话</span>
+        </button>
+
+        <div class="readout" aria-label="实时参数快照">
+          <h3>实时快照</h3>
+          <div><span>mouthOpen</span><b id="live-mouth">0.00</b></div>
+          <div><span>eyeBlink</span><b id="live-eye">1.00</b></div>
+          <div><span>lookX / lookY</span><b id="live-look">0.00 / 0.00</b></div>
+          <div><span>speaking</span><b id="live-speaking">false</b></div>
+        </div>
+
+        <p class="meta" id="meta">正在装配引擎…</p>
+      </aside>
+    </main>
+
+    <div id="error" class="error" hidden></div>
+  </div>
+
+  <script type="module">
+    import { Engine } from '../src/core/engine.js';
+    import { StaticAdapter, MOOD_STYLE } from '../src/adapters/static.js';
+
+    const $ = (id) => document.getElementById(id);
+
+    const MOOD_LABELS = {
+      neutral: 'neutral · 平静',
+      happy: 'happy · 开心',
+      angry: 'angry · 生气',
+      sad: 'sad · 难过',
+    };
+
+    function showError(err) {
+      const el = $('error');
+      el.hidden = false;
+      el.textContent = '测试页启动失败：\n\n' + (err && err.stack ? err.stack : String(err));
+    }
+
+    window.addEventListener('unhandledrejection', (event) => showError(event.reason));
+
+    async function boot() {
+      const canvas = $('stage');
+      const stage = canvas.parentElement;
+      const adapter = new StaticAdapter();
+      const engine = new Engine({ adapter });
+
+      const sliders = {
+        mouthOpen: $('mouthOpen'),
+        eyeBlink: $('eyeBlink'),
+        lookX: $('lookX'),
+        lookY: $('lookY'),
+      };
+      const outputs = {
+        mouthOpen: $('out-mouthOpen'),
+        eyeBlink: $('out-eyeBlink'),
+        lookX: $('out-lookX'),
+        lookY: $('out-lookY'),
+      };
+
+      const STAGE_PADDING = 24; // .stage 左右 padding 12px
+      function stageSize() {
+        const available = Math.max(240, stage.clientWidth - STAGE_PADDING);
+        const width = Math.min(560, Math.floor(available));
+        const height = Math.round(width * 1.25); // 设计稿 400×500
+        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+        return { width, height, dpr };
+      }
+
+      const initial = stageSize();
+      canvas.style.width = initial.width + 'px';
+      canvas.style.height = initial.height + 'px';
+
+      await engine.mount(canvas, initial);
+      await engine.loadAsset({ id: 'procedural-demo', note: '纯程序化示例角色，无外部资源' });
+
+      // mood 下拉由 MOOD_STYLE 生成，新增情绪只改适配器即可
+      const moodSelect = $('mood');
+      for (const mood of Object.keys(MOOD_STYLE)) {
+        const option = document.createElement('option');
+        option.value = mood;
+        option.textContent = MOOD_LABELS[mood] || mood;
+        moodSelect.append(option);
+      }
+      moodSelect.value = 'neutral';
+      $('out-mood').textContent = moodSelect.value;
+
+      // ── 模拟说话状态 ──
+      let simOn = false;
+      let simPhase = 0;
+      const speakBtn = $('speak');
+      const speakLabel = $('speak-label');
+
+      function stopSim(resetMouth = true) {
+        simOn = false;
+        speakBtn.classList.remove('on');
+        speakBtn.setAttribute('aria-pressed', 'false');
+        speakLabel.textContent = '模拟说话';
+        engine.bus.set('speaking', false);
+        if (resetMouth) {
+          engine.bus.set('mouthOpen', 0);
+          sliders.mouthOpen.value = '0';
+          outputs.mouthOpen.textContent = '0.00';
+        }
+      }
+
+      function startSim() {
+        simOn = true;
+        simPhase = 0;
+        speakBtn.classList.add('on');
+        speakBtn.setAttribute('aria-pressed', 'true');
+        speakLabel.textContent = '停止模拟';
+        engine.bus.set('speaking', true);
+      }
+
+      speakBtn.addEventListener('click', () => (simOn ? stopSim() : startSim()));
+
+      // ── 滑块 → 总线（适配器只读快照） ──
+      for (const key of Object.keys(sliders)) {
+        sliders[key].addEventListener('input', () => {
+          const value = Number(sliders[key].value);
+          engine.bus.set(key, value);
+          outputs[key].textContent = value.toFixed(2);
+          if (key === 'mouthOpen' && simOn) stopSim(false);
+        });
+      }
+
+      moodSelect.addEventListener('change', () => {
+        engine.bus.set('mood', moodSelect.value);
+        $('out-mood').textContent = moodSelect.value;
+      });
+
+      // ── 鼠标 → 视线 ──
+      canvas.addEventListener('pointermove', (event) => {
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const lookX = Math.max(-1, Math.min(1, ((event.clientX - rect.left) / rect.width) * 2 - 1));
+        const lookY = Math.max(-1, Math.min(1, ((event.clientY - rect.top) / rect.height) * 2 - 1));
+        engine.bus.set('lookX', lookX);
+        engine.bus.set('lookY', lookY);
+        sliders.lookX.value = String(lookX.toFixed(2));
+        sliders.lookY.value = String(lookY.toFixed(2));
+        outputs.lookX.textContent = lookX.toFixed(2);
+        outputs.lookY.textContent = lookY.toFixed(2);
+      });
+
+      canvas.addEventListener('pointerleave', () => {
+        engine.bus.setMany({ lookX: 0, lookY: 0 });
+        sliders.lookX.value = '0';
+        sliders.lookY.value = '0';
+        outputs.lookX.textContent = '0.00';
+        outputs.lookY.textContent = '0.00';
+      });
+
+      // ── HUD + 说话正弦波（与引擎自己的 rAF 循环相互独立） ──
+      // 注意：engine.stats.fps 是「1000 / 单帧渲染耗时」，不是屏幕刷新率；
+      // 这里另外按 rAF 回调频率测真实 FPS，顶部展示真实值。
+      let lastFrameTime = 0;
+      let hudAcc = 200; // 首帧就刷新一次 HUD，避免开局显示「正在装配引擎…」
+      let measuredFps = 0;
+      let fpsFrames = 0;
+      let fpsWindowStart = 0;
+
+      function hudLoop(now) {
+        const dt = lastFrameTime ? Math.min(100, now - lastFrameTime) : 16;
+        lastFrameTime = now;
+
+        // 真实 FPS：每 500ms 统计一次 rAF 回调数
+        if (!fpsWindowStart) fpsWindowStart = now;
+        fpsFrames++;
+        const fpsElapsed = now - fpsWindowStart;
+        if (fpsElapsed >= 500) {
+          measuredFps = (fpsFrames * 1000) / fpsElapsed;
+          fpsFrames = 0;
+          fpsWindowStart = now;
+        }
+
+        if (simOn) {
+          simPhase += dt / 1000;
+          // 两个不同频率叠加：模拟元音起伏 + 辅音毛刺
+          const vowel = Math.max(0, Math.sin(simPhase * 8.2));
+          const consonant = Math.max(0, Math.sin(simPhase * 19.7 + 1.1));
+          let openness = 0.06 + 0.78 * vowel + 0.16 * consonant;
+          if (simPhase % 2.4 < 0.18) openness *= 0.18; // 换气短停
+          openness = Math.min(1, openness);
+          engine.bus.set('mouthOpen', openness);
+          engine.bus.set('speaking', true);
+          sliders.mouthOpen.value = openness.toFixed(2);
+          outputs.mouthOpen.textContent = openness.toFixed(2);
+        }
+
+        hudAcc += dt;
+        if (hudAcc >= 200) {
+          hudAcc = 0;
+          const stats = engine.stats;
+          $('hud-fps').textContent = measuredFps > 0 ? measuredFps.toFixed(0) : '—';
+          $('hud-over').textContent = String(stats.overBudget);
+          $('hud-frames').textContent = String(stats.frames);
+          $('hud-avg').textContent = stats.avgMs > 0 ? `${stats.avgMs.toFixed(2)} ms` : '—';
+          $('live-mouth').textContent = engine.bus.get('mouthOpen').toFixed(2);
+          $('live-eye').textContent = engine.bus.get('eyeBlink').toFixed(2);
+          $('live-look').textContent = `${engine.bus.get('lookX').toFixed(2)} / ${engine.bus.get('lookY').toFixed(2)}`;
+          $('live-speaking').textContent = String(engine.bus.get('speaking'));
+          $('meta').textContent =
+            `图层 ${adapter.layers.length} · caps TEXTURE_SWAP · dpr ${adapter.dpr} · 帧预算 16.7ms`;
+        }
+
+        requestAnimationFrame(hudLoop);
+      }
+
+      // 窗口尺寸变化：等比重设后备像素，避免模糊
+      let resizeTimer = 0;
+      window.addEventListener('resize', () => {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+          const size = stageSize();
+          canvas.style.width = size.width + 'px';
+          canvas.style.height = size.height + 'px';
+          adapter.resize(size.width, size.height, size.dpr);
+        }, 120);
+      });
+
+      engine.start();
+      requestAnimationFrame(hudLoop);
+
+      // 调试/自动化入口（浏览器控制台可看 engine.stats、bus 快照）
+      window.__ziyan = { engine, adapter };
+    }
+
+    boot().catch(showError);
+  </script>
+</body>
+</html>

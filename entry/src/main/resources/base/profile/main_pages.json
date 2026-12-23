@@ -1,0 +1,17 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/Onboarding",
+    "pages/OnboardingMode",
+    "pages/ModeSettings",
+    "pages/CloudToolsSettings",
+    "pages/CloudLlmSettings",
+    "pages/Cards",
+    "pages/PersonaEdit",
+    "pages/ReminderEdit",
+    "pages/ModelPicker",
+    "pages/CardPicker",
+    "pages/ProactiveSettings",
+    "pages/Legal"
+  ]
+}

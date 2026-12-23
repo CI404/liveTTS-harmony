@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>自研引擎 · Live2D 测试台（真 Cubism Core + Hiyori）</title>
+<!--
+  Live2D 后端浏览器测试台。
+
+  跑法：
+    cd engine
+    node test/serve.mjs
+    打开 http://127.0.0.1:8787/test/live2d.html
+
+  运行时（BYO Core）：
+    引擎不分发 Cubism Core。页面默认从 ../assets/live2d-core/live2dcubismcore.min.js
+    加载官方 Core；没有这个文件时页面会显示一段可读的提示，而不是白屏。
+    也可以 ?core=/你的/路径/live2dcubismcore.min.js 覆盖。
+
+  模型：默认 Hiyori（官方示例模型），?model= 可换。
+
+  截图脚本（无头 Chrome + CDP）见 docs/LIVE2D_RUNTIME.md 的“可视证明”一节。
+-->
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 38%, #1b2438 0%, #0c111c 58%, #06080e 100%);
+    color: #e8edf7;
+    font: 13px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  #stage { position: fixed; inset: 0; }
+  #stage canvas { display: block; width: 100%; height: 100%; }
+
+  #hud {
+    position: fixed; left: 14px; top: 14px; width: 300px;
+    padding: 12px 14px;
+    background: rgba(10, 14, 23, 0.82);
+    border: 1px solid rgba(120, 155, 220, 0.22);
+    border-radius: 12px;
+    backdrop-filter: blur(8px);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+    user-select: none;
+  }
+  #hud h1 {
+    margin: 0 0 2px; font-size: 14px; letter-spacing: 0.4px; font-weight: 650;
+  }
+  #hud .sub { margin: 0 0 10px; font-size: 11px; color: #8f9db8; }
+  .stats { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 8px 0 10px; font-size: 11.5px; }
+  .stats dt { color: #8f9db8; }
+  .stats dd { margin: 0; color: #dfe8fa; font-variant-numeric: tabular-nums; }
+  .row { margin: 7px 0; }
+  .row label { display: flex; justify-content: space-between; font-size: 11.5px; color: #aab8d2; margin-bottom: 2px; }
+  .row label output { color: #7fd3ff; font-variant-numeric: tabular-nums; }
+  input[type="range"] { width: 100%; accent-color: #6aa8ff; }
+  select, button {
+    background: #182236; color: #e8edf7; border: 1px solid rgba(120, 155, 220, 0.3);
+    border-radius: 7px; padding: 5px 8px; font: inherit; cursor: pointer;
+  }
+  select { width: 100%; }
+  .btnrow { display: flex; gap: 8px; margin-top: 9px; }
+  .btnrow button { flex: 1; }
+  .btnrow button:hover { border-color: #6aa8ff; }
+  .warn { margin-top: 9px; font-size: 11px; color: #e7c46b; max-height: 84px; overflow: auto; white-space: pre-wrap; }
+
+  #banner {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    max-width: 720px; padding: 22px 26px; border-radius: 14px;
+    background: rgba(40, 16, 20, 0.94); border: 1px solid rgba(255, 120, 120, 0.5);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6); display: none;
+  }
+  #banner.show { display: block; }
+  #banner h2 { margin: 0 0 8px; font-size: 16px; color: #ffd7d7; }
+  #banner p { margin: 6px 0; color: #ffbcbc; font-size: 12.5px; }
+  #banner code { color: #ffe9a8; font-size: 12px; word-break: break-all; }
+
+  #foot {
+    position: fixed; right: 14px; bottom: 12px; font-size: 11px; color: #5f6c85;
+    text-align: right; user-select: none;
+  }
+</style>
+</head>
+<body>
+  <div id="stage"><canvas id="canvas"></canvas></div>
+
+  <section id="hud" aria-label="调试面板">
+    <h1>Live2D 后端 · 测试台</h1>
+    <p class="sub">真 Cubism Core + Hiyori.moc3 · Canvas2D 逐三角形贴图</p>
+    <dl class="stats">
+      <dt>FPS</dt><dd id="s-fps">—</dd>
+      <dt>帧数</dt><dd id="s-frames">0</dd>
+      <dt>Core</dt><dd id="s-core">加载中…</dd>
+      <dt>网格</dt><dd id="s-mesh">—</dd>
+      <dt>口型参数</dt><dd id="s-mouth">—</dd>
+      <dt>状态</dt><dd id="s-status">加载 Core / 模型…</dd>
+    </dl>
+
+    <div class="row">
+      <label for="mouth">mouthOpen（口型） <output id="o-mouth">0.00</output></label>
+      <input id="mouth" type="range" min="0" max="1" step="0.01" value="0.55">
+    </div>
+    <div class="row">
+      <label for="eye">eyeBlink（睁眼程度） <output id="o-eye">1.00</output></label>
+      <input id="eye" type="range" min="0" max="1" step="0.01" value="1">
+    </div>
+    <div class="row">
+      <label for="lookx">lookX（视线 X） <output id="o-lookx">0.00</output></label>
+      <input id="lookx" type="range" min="-1" max="1" step="0.01" value="0">
+    </div>
+    <div class="row">
+      <label for="looky">lookY（视线 Y，+下） <output id="o-looky">0.00</output></label>
+      <input id="looky" type="range" min="-1" max="1" step="0.01" value="0">
+    </div>
+    <div class="row">
+      <label for="mood">mood（情绪）</label>
+      <select id="mood">
+        <option value="neutral" selected>neutral</option>
+        <option value="happy">happy</option>
+        <option value="angry">angry</option>
+        <option value="sad">sad</option>
+      </select>
+    </div>
+    <div class="btnrow">
+      <button id="talk" type="button">模拟说话</button>
+      <button id="reset" type="button">重置</button>
+    </div>
+    <div class="warn" id="s-warn"></div>
+  </section>
+
+  <div id="banner" role="alert">
+    <h2>Live2D 运行时未就绪</h2>
+    <p id="banner-msg"></p>
+    <p>引擎不分发 Cubism Core。请从 Live2D 官网获取 <code>live2dcubismcore.min.js</code>，
+      放到 <code>assets/live2d-core/</code> 后刷新；或用 <code>?core=…</code> 指定你自备的 Core。</p>
+    <p>详见 <code>docs/LIVE2D_RUNTIME.md</code>（BYO Core 的放置步骤与许可说明）。</p>
+  </div>
+
+  <div id="foot">鼠标在画布内移动 = 视线 · 自动眨眼由 Engine 调度（约 2.5–5.5s 一次）</div>
+
+<script type="module">
+import { ParameterBus } from '../src/core/parameter-bus.js';
+import { Engine } from '../src/core/engine.js';
+import { Live2DAdapter, DEFAULT_CORE_PATH, DEFAULT_MODEL_PATH } from '../src/adapters/live2d.js';
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const q = (name, fallback) => {
+  const v = params.get(name);
+  return v === null || v === '' ? fallback : v;
+};
+
+const corePath = q('core', DEFAULT_CORE_PATH);
+const model3Path = q('model', DEFAULT_MODEL_PATH);
+const zoom = Number(q('zoom', '1')) || 1;
+const initialMouth = Math.max(0, Math.min(1, Number(q('mouth', '0.55')) || 0));
+const noBlink = q('noblink', '0') === '1';
+
+const canvas = $('canvas');
+const bus = new ParameterBus();
+const adapter = new Live2DAdapter({ zoom });
+const engine = new Engine({ adapter, bus });
+
+let ready = false;
+let loadError = null;
+let fps = 0;
+let fpsFrames = 0;
+let fpsLast = performance.now();
+let talking = false;
+let t = 0;
+
+// 给无头 Chrome 截图脚本的探针（不要当业务 API 用）
+window.__live2d = {
+  ready: false,
+  frames: 0,
+  error: null,
+  adapter,
+  engine,
+  eyesOpen: () => adapter.getParameterValue('ParamEyeLOpen'),
+  stats: () => adapter.getStats(),
+};
+
+function showBanner(message) {
+  $('banner').classList.add('show');
+  $('banner-msg').textContent = message;
+  $('s-status').textContent = '加载失败（已降级为提示）';
+}
+
+function syncHud() {
+  const stats = adapter.getStats();
+  $('s-fps').textContent = fps.toFixed(1);
+  $('s-frames').textContent = String(stats.framesRendered);
+  if (adapter.coreVersion) {
+    $('s-core').textContent = `06.00.0001 / 0x${(adapter.coreVersion >>> 0).toString(16)}`;
+  }
+  if (adapter.drawableCount) {
+    $('s-mesh').textContent = `${adapter.drawableCount} drawable · ${stats.triangles} 三角形/帧`;
+  }
+  const mouthParam = adapter.getParameterValue('ParamMouthOpenY');
+  $('s-mouth').textContent = mouthParam === undefined ? '—' : `ParamMouthOpenY = ${mouthParam.toFixed(3)}`;
+  const problems = stats.warnings.length ? stats.warnings.join('\n') : '';
+  $('s-warn').textContent = problems;
+}
+
+function wireControls() {
+  const mouth = $('mouth');
+  const eye = $('eye');
+  const lookx = $('lookx');
+  const looky = $('looky');
+  const mood = $('mood');
+
+  mouth.value = String(initialMouth);
+  bus.set('mouthOpen', initialMouth);
+  $('o-mouth').textContent = initialMouth.toFixed(2);
+
+  const bindRange = (input, out, name) => {
+    input.addEventListener('input', () => {
+      const v = Number(input.value);
+      bus.set(name, v);
+      out.textContent = v.toFixed(2);
+    });
+  };
+  bindRange(mouth, $('o-mouth'), 'mouthOpen');
+  bindRange(eye, $('o-eye'), 'eyeBlink');
+  bindRange(lookx, $('o-lookx'), 'lookX');
+  bindRange(looky, $('o-looky'), 'lookY');
+
+  mood.addEventListener('change', () => bus.set('mood', mood.value));
+
+  $('talk').addEventListener('click', () => {
+    talking = !talking;
+    $('talk').textContent = talking ? '停止说话' : '模拟说话';
+    bus.set('speaking', talking);
+  });
+
+  $('reset').addEventListener('click', () => {
+    talking = false;
+    $('talk').textContent = '模拟说话';
+    mouth.value = '0.55'; bus.set('mouthOpen', 0.55); $('o-mouth').textContent = '0.55';
+    eye.value = '1'; bus.set('eyeBlink', 1); $('o-eye').textContent = '1.00';
+    lookx.value = '0'; bus.set('lookX', 0); $('o-lookx').textContent = '0.00';
+    looky.value = '0'; bus.set('lookY', 0); $('o-looky').textContent = '0.00';
+    mood.value = 'neutral'; bus.set('mood', 'neutral');
+    bus.set('speaking', false);
+  });
+
+  // 鼠标 = 视线（归一化到画布中心，-1..1）
+  canvas.addEventListener('pointermove', (event) => {
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = ((event.clientY - rect.top) / rect.height) * 2 - 1;
+    bus.set('lookX', Math.max(-1, Math.min(1, nx)));
+    bus.set('lookY', Math.max(-1, Math.min(1, ny)));
+    lookx.value = String(bus.get('lookX').toFixed(2));
+    looky.value = String(bus.get('lookY').toFixed(2));
+    $('o-lookx').textContent = bus.get('lookX').toFixed(2);
+    $('o-looky').textContent = bus.get('lookY').toFixed(2);
+  });
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const width = Math.max(1, Math.floor(window.innerWidth));
+  const height = Math.max(1, Math.floor(window.innerHeight));
+  adapter.resize(width, height, dpr);
+}
+
+async function boot() {
+  try {
+    bus.setMany({ mouthOpen: initialMouth, eyeBlink: 1, lookX: 0, lookY: 0, mood: 'neutral' });
+    await engine.mount(canvas, {
+      width: Math.max(1, window.innerWidth),
+      height: Math.max(1, window.innerHeight),
+      dpr: Math.min(window.devicePixelRatio || 1, 2),
+    });
+    await engine.loadAsset({ corePath, model3Path });
+    if (noBlink) engine._blink.next = Number.POSITIVE_INFINITY; // 截图用：关掉自动眨眼，画面可复现
+    wireControls();
+    window.addEventListener('resize', resize);
+    engine.start();
+    ready = true;
+    window.__live2d.ready = true;
+    $('s-status').textContent = '运行中 ✔';
+    $('s-core').textContent = `06.00.0001 / 0x${(adapter.coreVersion >>> 0).toString(16)}`;
+    setInterval(syncHud, 250);
+  } catch (err) {
+    loadError = err;
+    window.__live2d.error = String(err && err.message ? err.message : err);
+    console.error('[live2d] 加载失败：', err);
+    showBanner(String(err && err.message ? err.message : err));
+  }
+}
+
+// 真实帧率（rAF 回调频率），不是 engine.stats.fps（那是单帧耗时换算）
+function measureFps(now) {
+  fpsFrames++;
+  if (now - fpsLast >= 500) {
+    fps = (fpsFrames * 1000) / (now - fpsLast);
+    fpsFrames = 0;
+    fpsLast = now;
+  }
+  window.__live2d.frames = adapter.framesRendered;
+  if (talking) {
+    t += 1 / 60;
+    bus.set('mouthOpen', 0.5 + 0.45 * Math.sin(t * 11) * Math.sin(t * 3.1));
+  }
+  requestAnimationFrame(measureFps);
+}
+requestAnimationFrame(measureFps);
+
+boot();
+</script>
+</body>
+</html>

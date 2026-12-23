@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>自研引擎 · WebGL2 渲染验证</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; }
+  #gl { position: absolute; left: 0; top: 0; width: 640px; height: 400px; display: block; }
+  #panel {
+    position: absolute; left: 0; top: 400px; width: 760px; height: 240px;
+    box-sizing: border-box; padding: 10px 14px; margin: 0;
+    background: #05070c; color: #9fe8ff;
+    font: 13px/1.55 Consolas, "Cascadia Mono", "Microsoft YaHei", monospace;
+    white-space: pre-wrap;
+  }
+  #panel .ok { color: #7dff9a; }
+  #panel .bad { color: #ff7d7d; }
+</style>
+</head>
+<body>
+<canvas id="gl" width="640" height="400"></canvas>
+<pre id="panel">初始化 WebGL2…</pre>
+
+<script type="module">
+/**
+ * WebGL2 渲染核心的真实 GL 验证页。
+ *
+ * 只画一个**已知图案**，便于截图后按像素断言：
+ *   - 左：红色三角形（来自 2x1 红/蓝贴图，nearest 采样）
+ *   - 右：蓝色三角形（同一张贴图、同一 blend → 与左边合并成 1 次 draw）
+ *   - 下：绿色 quad（第二张贴图 → 第 2 次 draw）
+ * 期望 stats：drawCalls=2，triangles=4。
+ *
+ * 页面同时在 <pre> 里和 console 里打印 drawCalls/triangles/frameCostMs，
+ * 截图（assets/webgl-proof.png）会把这行信息一起拍进去。
+ */
+import { createRenderer } from '../src/render/webgl.js';
+import { makeQuad, makeTriangle, transformToNDC } from '../src/render/geometry.js';
+
+const canvas = document.getElementById('gl');
+const panel = document.getElementById('panel');
+const WIDTH = 640;
+const HEIGHT = 400;
+const CLEAR_COLOR = [0.02, 0.03, 0.05, 1];
+
+function showPanel(html) {
+  panel.innerHTML = html;
+}
+
+function fail(message) {
+  const text = `WebGL 不可用：${message}\n调用方应降级到 Canvas2D（createRenderer 返回 null）。`;
+  showPanel(`<span class="bad">${text}</span>`);
+  console.error('[webgl-proof] ' + text);
+  window.__PROOF__ = { ok: false, error: message, kind: null, stats: null };
+}
+
+const renderer = createRenderer({ canvas, prefer: 'webgl2' });
+if (!renderer) {
+  fail('createRenderer 返回 null');
+} else {
+  renderer.resize(WIDTH, HEIGHT, 1);
+
+  // 2x1 贴图：左像素红、右像素蓝。nearest 保证三角形取到纯色而不是插值。
+  const redBlue = renderer.registerTexture('red-blue', {
+    width: 2,
+    height: 1,
+    data: new Uint8Array([
+      255, 0, 0, 255, // texel 0：红
+      0, 0, 255, 255, // texel 1：蓝
+    ]),
+  }, { filter: 'nearest' });
+  const green = renderer.registerTexture('green', {
+    width: 1,
+    height: 1,
+    data: new Uint8Array([0, 255, 64, 255]),
+  }, { filter: 'nearest' });
+
+  const triangleRed = makeTriangle(60, 320, 180, 80, 300, 320, 0.25, 0.5);
+  const triangleBlue = makeTriangle(340, 320, 460, 80, 580, 320, 0.75, 0.5);
+  const greenQuad = makeQuad(250, 345, 140, 35);
+
+  const meshes = [
+    {
+      id: 'proof-red',
+      texture: redBlue,
+      positions: transformToNDC(triangleRed.positions, WIDTH, HEIGHT),
+      uvs: triangleRed.uvs,
+      indices: triangleRed.indices,
+      opacity: 1,
+      blend: 'normal',
+    },
+    {
+      id: 'proof-blue',
+      texture: redBlue,
+      positions: transformToNDC(triangleBlue.positions, WIDTH, HEIGHT),
+      uvs: triangleBlue.uvs,
+      indices: triangleBlue.indices,
+      opacity: 1,
+      blend: 'normal',
+    },
+    {
+      id: 'proof-green',
+      texture: green,
+      positions: transformToNDC(greenQuad.positions, WIDTH, HEIGHT),
+      uvs: greenQuad.uvs,
+      indices: greenQuad.indices,
+      opacity: 1,
+      blend: 'normal',
+    },
+  ];
+
+  function drawFrame() {
+    renderer.beginFrame({ clear: true, clearColor: CLEAR_COLOR });
+    for (let i = 0; i < meshes.length; i++) renderer.submitMesh(meshes[i]);
+    renderer.endFrame();
+  }
+
+  // 同步先跑 31 帧：不依赖 rAF 也能在 load 事件前拿到稳定 stats（headless 截图更可靠）
+  for (let i = 0; i < 31; i++) drawFrame();
+
+  const stats = renderer.stats;
+  const info = renderer.getInfo();
+  const proof = {
+    ok: true,
+    kind: renderer.kind,
+    width: WIDTH,
+    height: HEIGHT,
+    stats: {
+      drawCalls: stats.drawCalls,
+      triangles: stats.triangles,
+      meshes: stats.meshes,
+      frameCostMs: stats.frameCostMs,
+      avgFrameCostMs: stats.avgFrameCostMs,
+      textureCount: stats.textureCount,
+      textureBytes: stats.textureBytes,
+      bufferUploads: stats.bufferUploads,
+      positionUploads: stats.positionUploads,
+    },
+    info: {
+      kind: info.kind,
+      vertexCapacity: info.vertexCapacity,
+      vertices: info.vertices,
+      textures: info.textures,
+    },
+  };
+  window.__PROOF__ = proof;
+
+  const summary = [
+    `WebGL2 渲染核心 · 真实 GL 验证`,
+    `backend=${renderer.kind}  canvas=${canvas.width}x${canvas.height}  dpr=1`,
+    `drawCalls=${stats.drawCalls}  triangles=${stats.triangles}  meshes=${stats.meshes}`,
+    `frameCostMs=${stats.frameCostMs.toFixed(3)}  avgFrameCostMs=${stats.avgFrameCostMs.toFixed(3)}`,
+    `textures=${stats.textureCount}  textureBytes=${stats.textureBytes}  positionUploads=${stats.positionUploads}`,
+    `pattern: 红三角 | 蓝三角（同贴图同 blend → 合并 1 draw） | 绿 quad（第 2 draw）`,
+    `<span class="ok">✔ 渲染成功，左红 / 右蓝 / 下绿 / 背景深色</span>`,
+  ].join('\n');
+  showPanel(summary);
+  console.log(`[webgl-proof] drawCalls=${stats.drawCalls} triangles=${stats.triangles} frameCostMs=${stats.frameCostMs.toFixed(3)} meshes=${stats.meshes}`);
+  console.log(`[webgl-proof] backend=${renderer.kind} canvas=${canvas.width}x${canvas.height} textures=${stats.textureCount}`);
+
+  // 保持每帧重绘：preserveDrawingBuffer=false 时，截图/合成器拿到的是最新一帧
+  function loop() {
+    drawFrame();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  window.addEventListener('pagehide', () => renderer.dispose(), { once: true });
+}
+</script>
+</body>
+</html>

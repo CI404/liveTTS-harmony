@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>自研引擎 · Live2D 程序化待机证据帧（同相机 3 帧）</title>
+<!--
+  证据页：固定 720×960 画布 / 固定相机（zoom=1、Offset=0）/ 固定 seed=0x2f6e2b1，
+  按固定步数（16ms/帧）推进程序化待机后渲染一帧；截图脚本取 canvas.toDataURL()。
+  frame=1 头部右摆 + 身体左摆（睁眼）
+  frame=2 头部左摆 + 身体右摆（睁眼）
+  frame=3 歪头 + 眨眼（闭眼）
+  运行：node test/serve.mjs 后访问 /test/live2d-idle-evidence.html?frame=1|2|3
+  自动化：node test/live2d-idle-shots.mjs（先起 serve，再 CDP 抓 3 帧写 docs/evidence/live2d-idle/）
+-->
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0f16; overflow: hidden; }
+  #canvas { display: block; width: 720px; height: 960px; }
+  #hud {
+    position: fixed; left: 10px; top: 10px; color: #dfe8fa; font: 12px/1.5 Consolas, monospace;
+    background: rgba(0, 0, 0, 0.45); padding: 6px 8px; border-radius: 6px; white-space: pre;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas" width="720" height="960"></canvas>
+<pre id="hud"></pre>
+<script type="module">
+import { Live2DAdapter } from '../src/adapters/live2d.js';
+
+const q = new URLSearchParams(location.search);
+const frame = q.get('frame') || '1';
+// 与 test/live2d-idle-shots.mjs 里的注释一致：每一步 16ms，固定 seed 的确定性时间点
+const FRAME_UPDATES = { '1': 532, '2': 147, '3': 1368 };
+const updates = q.has('updates') ? Number(q.get('updates')) : (FRAME_UPDATES[frame] || 0);
+const canvas = document.getElementById('canvas');
+const hud = document.getElementById('hud');
+const adapter = new Live2DAdapter({
+  live2d: {
+    enabled: true,
+    corePath: q.get('core') || '../assets/live2d-core/live2dcubismcore.min.js',
+  },
+  idle: { enabled: true, seed: 0x2f6e2b1 },
+  background: '#0b0f16',
+  zoom: Number(q.get('zoom') || 1),
+});
+window.__idleEvidence = { ready: false, error: null, frame, updates, adapter };
+
+async function boot() {
+  try {
+    await adapter.init({ canvas, width: 720, height: 960, dpr: 1 });
+    await adapter.load({ model3Path: q.get('model') || '../assets/live2d-hiyori/Hiyori.model3.json' });
+    adapter.setIdleEnabled(true);
+    const p = { mouthOpen: 0, eyeBlink: 1, lookX: 0, lookY: 0, mood: 'neutral', speaking: false };
+    for (let i = 0; i < updates; i++) adapter.update(16, p);
+    adapter.render();
+    const info = adapter.getIdleInfo();
+    const snapshot = {
+      frame, updates, seconds: +(updates * 16 / 1000).toFixed(3),
+      idleGain: info.gain,
+      AngleX: adapter.getParameterValue('ParamAngleX'),
+      AngleY: adapter.getParameterValue('ParamAngleY'),
+      AngleZ: adapter.getParameterValue('ParamAngleZ'),
+      BodyX: adapter.getParameterValue('ParamBodyAngleX'),
+      BodyY: adapter.getParameterValue('ParamBodyAngleY'),
+      BodyZ: adapter.getParameterValue('ParamBodyAngleZ'),
+      Breath: adapter.getParameterValue('ParamBreath'),
+      EyeL: adapter.getParameterValue('ParamEyeLOpen'),
+      EyeR: adapter.getParameterValue('ParamEyeROpen'),
+      targetCount: info.stats.targetCount,
+      tiltCount: info.stats.tiltCount,
+      blinkEpisodes: info.stats.blinkEpisodes,
+      canvas: [canvas.width, canvas.height],
+      background: '#0b0f16',
+      camera: { zoom: 1, offsetX: 0, offsetY: 0 },
+    };
+    hud.textContent = JSON.stringify(snapshot, null, 1);
+    Object.assign(window.__idleEvidence, { ready: true, snapshot });
+  } catch (err) {
+    window.__idleEvidence.error = String(err && err.message ? err.message : err);
+    hud.textContent = 'ERROR: ' + window.__idleEvidence.error;
+    console.error(err);
+  }
+}
+boot();
+</script>
+</body>
+</html>

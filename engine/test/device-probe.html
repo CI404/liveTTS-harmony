@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kirin GL Probe</title>
+<style>
+ html,body{margin:0;background:#0b0d11;color:#dfe3ea;font:13px/1.5 -apple-system,system-ui,sans-serif}
+ #hud{padding:10px 12px;white-space:pre;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+ #cv{display:block;width:100vw;height:52vh}
+ .ok{color:#5FD3A0} .bad{color:#FF7B72} .warn{color:#E8C26A}
+</style></head><body>
+<canvas id="cv"></canvas>
+<div id="hud">初始化…</div>
+<script>
+(function(){
+  var out = [];
+  function line(s){ out.push(s); document.getElementById('hud').textContent = out.join('\n'); }
+  var cv = document.getElementById('cv');
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width  = Math.floor(cv.clientWidth  * dpr);
+  cv.height = Math.floor(cv.clientHeight * dpr);
+
+  var gl = cv.getContext('webgl2', {antialias:false, alpha:true, premultipliedAlpha:true, preserveDrawingBuffer:false, powerPreference:'high-performance'});
+  var isGL2 = !!gl;
+  if(!gl){ gl = cv.getContext('webgl', {antialias:false, alpha:true, premultipliedAlpha:true}); }
+  if(!gl){ line('<span class="bad">✗ 没有 WebGL（WebGL1/2 都不可用）</span>'); return; }
+  line('WebGL: ' + (isGL2 ? 'WebGL2 <span class="ok">✓</span>' : 'WebGL1 <span class="warn">(降级)</span>'));
+  line('canvas 绘制缓冲: ' + cv.width + '×' + cv.height + '  dpr=' + dpr.toFixed(2));
+
+  var dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  var vendor = dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+  var renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  line('GPU vendor  : ' + vendor);
+  line('GPU renderer: ' + renderer);
+  line('GL_VERSION  : ' + gl.getParameter(gl.VERSION));
+  line('MAX_TEXTURE : ' + gl.getParameter(gl.MAX_TEXTURE_SIZE));
+
+  // ---- 3000 三角形压力测试 ----
+  var TRI = 3000;
+  var vs = 'attribute vec2 p; attribute vec4 c; varying vec4 v;' +
+           'void main(){ v=c; gl_Position=vec4(p,0.0,1.0); }';
+  var fs = 'precision mediump float; varying vec4 v; void main(){ gl_FragColor=v; }';
+  function sh(t,s){ var o=gl.createShader(t); gl.shaderSource(o,s); gl.compileShader(o);
+    if(!gl.getShaderParameter(o,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; }
+  var prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(prog); gl.useProgram(prog);
+
+  var pos = new Float32Array(TRI*3*2), col = new Float32Array(TRI*3*4);
+  for(var i=0;i<TRI;i++){
+    var cx=(Math.random()*2-1)*0.9, cy=(Math.random()*2-1)*0.9, r=0.02+Math.random()*0.05;
+    for(var k=0;k<3;k++){
+      var a=k*2.0944 + Math.random()*0.3;
+      pos[(i*3+k)*2]   = cx + Math.cos(a)*r;
+      pos[(i*3+k)*2+1] = cy + Math.sin(a)*r;
+      col[(i*3+k)*4]   = Math.random(); col[(i*3+k)*4+1]=Math.random();
+      col[(i*3+k)*4+2] = Math.random(); col[(i*3+k)*4+3]=0.85;
+    }
+  }
+  var bp = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+  var ap = gl.getAttribLocation(prog,'p'); gl.enableVertexAttribArray(ap); gl.vertexAttribPointer(ap,2,gl.FLOAT,false,0,0);
+  var bc = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bc); gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW);
+  var ac = gl.getAttribLocation(prog,'c'); gl.enableVertexAttribArray(ac); gl.vertexAttribPointer(ac,4,gl.FLOAT,false,0,0);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   // 预乘 alpha
+
+  var frames=0, t0=0, last=t0, best=0, worst=0, sumDt=0;
+  function loop(ts){
+    if(!t0){ t0=ts; last=ts; }
+    var dt = ts-last; last=ts;
+    frames++; sumDt+=dt;
+    if(dt>worst) worst=dt;
+    if(best===0||dt<best) best=dt;
+
+    gl.viewport(0,0,cv.width,cv.height);
+    gl.clearColor(0.043,0.051,0.067,1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, TRI*3);
+
+    if(ts-t0 < 3000){ requestAnimationFrame(loop); }
+    else {
+      var avg = sumDt/frames;
+      line('');
+      line('<span class="ok">3 秒压测（' + TRI + ' 三角形/帧，单次 draw call）</span>');
+      line('帧数: ' + frames + '  平均帧时: ' + avg.toFixed(2) + 'ms');
+      line('FPS ≈ ' + (1000/avg).toFixed(1));
+      line('最好 ' + best.toFixed(2) + 'ms / 最差 ' + worst.toFixed(2) + 'ms');
+      line('每帧三角形吞吐 ≈ ' + Math.round(TRI/(avg/1000)/1000) + 'k tris/s');
+    }
+  }
+  requestAnimationFrame(loop);
+})();
+</script></body></html>

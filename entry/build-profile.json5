@@ -1,0 +1,56 @@
+{
+  "apiType": "stageMode",
+  "buildOption": {
+    "externalNativeOptions": {
+      "path": "./src/main/cpp/CMakeLists.txt",
+      "arguments": "",
+      "cppFlags": "-std=c++17"
+    },
+    "arkOptions": {
+      // 构建 flavor 常量（运行时通过 BuildProfile.BUILD_FLAVOR 读取）：
+      //   local = 商店版（纯本地，无网络权限、无联网入口）
+      //   cloud = 联网版（单独分发，网络权限 + 联网模式入口）
+      // cloud target 在下面覆盖为 "cloud"；这里给 default / ohosTest 兜底 "local"。
+      "buildProfileFields": {
+        "BUILD_FLAVOR": "local"
+      }
+    }
+  },
+  "buildOptionSet": [
+    {
+      "name": "release",
+      "arkOptions": {
+        "obfuscation": {
+          "ruleOptions": {
+            "enable": false,
+            "files": [
+              "./obfuscation-rules.txt"
+            ]
+          }
+        }
+      }
+    },
+  ],
+  "targets": [
+    {
+      "name": "default"
+    },
+    {
+      // 联网版 target：源码与 default 相同，靠 BUILD_FLAVOR 常量 + 构建脚本注入
+      // 的 module.cloud.json5（含 INTERNET 权限）区分。只用 -p product=cloud 构建。
+      "name": "cloud",
+      "config": {
+        "buildOption": {
+          "arkOptions": {
+            "buildProfileFields": {
+              "BUILD_FLAVOR": "cloud"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "ohosTest",
+    }
+  ]
+}

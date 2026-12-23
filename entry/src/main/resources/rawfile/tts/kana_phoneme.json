@@ -1,0 +1,876 @@
+[
+ {
+  "kana": "きゃ",
+  "guess": "kya",
+  "phonemes": [
+   "ky",
+   "a"
+  ]
+ },
+ {
+  "kana": "きゅ",
+  "guess": "kyu",
+  "phonemes": [
+   "ky",
+   "u"
+  ]
+ },
+ {
+  "kana": "きょ",
+  "guess": "kyo",
+  "phonemes": [
+   "ky",
+   "o"
+  ]
+ },
+ {
+  "kana": "ぎゃ",
+  "guess": "gya",
+  "phonemes": [
+   "gy",
+   "a"
+  ]
+ },
+ {
+  "kana": "ぎゅ",
+  "guess": "gyu",
+  "phonemes": [
+   "gy",
+   "u"
+  ]
+ },
+ {
+  "kana": "ぎょ",
+  "guess": "gyo",
+  "phonemes": [
+   "gy",
+   "o"
+  ]
+ },
+ {
+  "kana": "しゃ",
+  "guess": "sha",
+  "phonemes": [
+   "sh",
+   "a"
+  ]
+ },
+ {
+  "kana": "しゅ",
+  "guess": "shu",
+  "phonemes": [
+   "sh",
+   "u"
+  ]
+ },
+ {
+  "kana": "しょ",
+  "guess": "sho",
+  "phonemes": [
+   "sh",
+   "o"
+  ]
+ },
+ {
+  "kana": "じゃ",
+  "guess": "ja",
+  "phonemes": [
+   "j",
+   "a"
+  ]
+ },
+ {
+  "kana": "じゅ",
+  "guess": "ju",
+  "phonemes": [
+   "j",
+   "u"
+  ]
+ },
+ {
+  "kana": "じょ",
+  "guess": "jo",
+  "phonemes": [
+   "j",
+   "o"
+  ]
+ },
+ {
+  "kana": "ちゃ",
+  "guess": "cha",
+  "phonemes": [
+   "ch",
+   "a"
+  ]
+ },
+ {
+  "kana": "ちゅ",
+  "guess": "chu",
+  "phonemes": [
+   "ch",
+   "u"
+  ]
+ },
+ {
+  "kana": "ちょ",
+  "guess": "cho",
+  "phonemes": [
+   "ch",
+   "o"
+  ]
+ },
+ {
+  "kana": "ぢゃ",
+  "guess": "ja",
+  "phonemes": [
+   "j",
+   "a"
+  ]
+ },
+ {
+  "kana": "ぢゅ",
+  "guess": "ju",
+  "phonemes": [
+   "j",
+   "u"
+  ]
+ },
+ {
+  "kana": "ぢょ",
+  "guess": "jo",
+  "phonemes": [
+   "j",
+   "o"
+  ]
+ },
+ {
+  "kana": "にゃ",
+  "guess": "nya",
+  "phonemes": [
+   "ny",
+   "a"
+  ]
+ },
+ {
+  "kana": "にゅ",
+  "guess": "nyu",
+  "phonemes": [
+   "ny",
+   "u"
+  ]
+ },
+ {
+  "kana": "にょ",
+  "guess": "nyo",
+  "phonemes": [
+   "ny",
+   "o"
+  ]
+ },
+ {
+  "kana": "ひゃ",
+  "guess": "hya",
+  "phonemes": [
+   "hy",
+   "a"
+  ]
+ },
+ {
+  "kana": "ひゅ",
+  "guess": "hyu",
+  "phonemes": [
+   "hy",
+   "u"
+  ]
+ },
+ {
+  "kana": "ひょ",
+  "guess": "hyo",
+  "phonemes": [
+   "hy",
+   "o"
+  ]
+ },
+ {
+  "kana": "びゃ",
+  "guess": "bya",
+  "phonemes": [
+   "by",
+   "a"
+  ]
+ },
+ {
+  "kana": "びゅ",
+  "guess": "byu",
+  "phonemes": [
+   "by",
+   "u"
+  ]
+ },
+ {
+  "kana": "びょ",
+  "guess": "byo",
+  "phonemes": [
+   "by",
+   "o"
+  ]
+ },
+ {
+  "kana": "ぴゃ",
+  "guess": "pya",
+  "phonemes": [
+   "py",
+   "a"
+  ]
+ },
+ {
+  "kana": "ぴゅ",
+  "guess": "pyu",
+  "phonemes": [
+   "py",
+   "u"
+  ]
+ },
+ {
+  "kana": "ぴょ",
+  "guess": "pyo",
+  "phonemes": [
+   "py",
+   "o"
+  ]
+ },
+ {
+  "kana": "みゃ",
+  "guess": "mya",
+  "phonemes": [
+   "my",
+   "a"
+  ]
+ },
+ {
+  "kana": "みゅ",
+  "guess": "myu",
+  "phonemes": [
+   "my",
+   "u"
+  ]
+ },
+ {
+  "kana": "みょ",
+  "guess": "myo",
+  "phonemes": [
+   "my",
+   "o"
+  ]
+ },
+ {
+  "kana": "りゃ",
+  "guess": "rya",
+  "phonemes": [
+   "ry",
+   "a"
+  ]
+ },
+ {
+  "kana": "りゅ",
+  "guess": "ryu",
+  "phonemes": [
+   "ry",
+   "u"
+  ]
+ },
+ {
+  "kana": "りょ",
+  "guess": "ryo",
+  "phonemes": [
+   "ry",
+   "o"
+  ]
+ },
+ {
+  "kana": "あ",
+  "guess": "a",
+  "phonemes": [
+   "a"
+  ]
+ },
+ {
+  "kana": "い",
+  "guess": "i",
+  "phonemes": [
+   "i"
+  ]
+ },
+ {
+  "kana": "う",
+  "guess": "u",
+  "phonemes": [
+   "u"
+  ]
+ },
+ {
+  "kana": "え",
+  "guess": "e",
+  "phonemes": [
+   "e"
+  ]
+ },
+ {
+  "kana": "お",
+  "guess": "o",
+  "phonemes": [
+   "o"
+  ]
+ },
+ {
+  "kana": "か",
+  "guess": "ka",
+  "phonemes": [
+   "k",
+   "a"
+  ]
+ },
+ {
+  "kana": "き",
+  "guess": "ki",
+  "phonemes": [
+   "k",
+   "i"
+  ]
+ },
+ {
+  "kana": "く",
+  "guess": "ku",
+  "phonemes": [
+   "k",
+   "u"
+  ]
+ },
+ {
+  "kana": "け",
+  "guess": "ke",
+  "phonemes": [
+   "k",
+   "e"
+  ]
+ },
+ {
+  "kana": "こ",
+  "guess": "ko",
+  "phonemes": [
+   "k",
+   "o"
+  ]
+ },
+ {
+  "kana": "が",
+  "guess": "ga",
+  "phonemes": [
+   "g",
+   "a"
+  ]
+ },
+ {
+  "kana": "ぎ",
+  "guess": "gi",
+  "phonemes": [
+   "g",
+   "i"
+  ]
+ },
+ {
+  "kana": "ぐ",
+  "guess": "gu",
+  "phonemes": [
+   "g",
+   "u"
+  ]
+ },
+ {
+  "kana": "げ",
+  "guess": "ge",
+  "phonemes": [
+   "g",
+   "e"
+  ]
+ },
+ {
+  "kana": "ご",
+  "guess": "go",
+  "phonemes": [
+   "g",
+   "o"
+  ]
+ },
+ {
+  "kana": "さ",
+  "guess": "sa",
+  "phonemes": [
+   "s",
+   "a"
+  ]
+ },
+ {
+  "kana": "し",
+  "guess": "shi",
+  "phonemes": [
+   "sh",
+   "i"
+  ]
+ },
+ {
+  "kana": "す",
+  "guess": "su",
+  "phonemes": [
+   "s",
+   "u"
+  ]
+ },
+ {
+  "kana": "せ",
+  "guess": "se",
+  "phonemes": [
+   "s",
+   "e"
+  ]
+ },
+ {
+  "kana": "そ",
+  "guess": "so",
+  "phonemes": [
+   "s",
+   "o"
+  ]
+ },
+ {
+  "kana": "ざ",
+  "guess": "za",
+  "phonemes": [
+   "z",
+   "a"
+  ]
+ },
+ {
+  "kana": "じ",
+  "guess": "ji",
+  "phonemes": [
+   "j",
+   "i"
+  ]
+ },
+ {
+  "kana": "ず",
+  "guess": "zu",
+  "phonemes": [
+   "z",
+   "u"
+  ]
+ },
+ {
+  "kana": "ぜ",
+  "guess": "ze",
+  "phonemes": [
+   "z",
+   "e"
+  ]
+ },
+ {
+  "kana": "ぞ",
+  "guess": "zo",
+  "phonemes": [
+   "z",
+   "o"
+  ]
+ },
+ {
+  "kana": "た",
+  "guess": "ta",
+  "phonemes": [
+   "t",
+   "a"
+  ]
+ },
+ {
+  "kana": "ち",
+  "guess": "chi",
+  "phonemes": [
+   "ch",
+   "i"
+  ]
+ },
+ {
+  "kana": "つ",
+  "guess": "tsu",
+  "phonemes": [
+   "ts",
+   "u"
+  ]
+ },
+ {
+  "kana": "て",
+  "guess": "te",
+  "phonemes": [
+   "t",
+   "e"
+  ]
+ },
+ {
+  "kana": "と",
+  "guess": "to",
+  "phonemes": [
+   "t",
+   "o"
+  ]
+ },
+ {
+  "kana": "だ",
+  "guess": "da",
+  "phonemes": [
+   "d",
+   "a"
+  ]
+ },
+ {
+  "kana": "ぢ",
+  "guess": "ji",
+  "phonemes": [
+   "j",
+   "i"
+  ]
+ },
+ {
+  "kana": "づ",
+  "guess": "zu",
+  "phonemes": [
+   "z",
+   "u"
+  ]
+ },
+ {
+  "kana": "で",
+  "guess": "de",
+  "phonemes": [
+   "d",
+   "e"
+  ]
+ },
+ {
+  "kana": "ど",
+  "guess": "do",
+  "phonemes": [
+   "d",
+   "o"
+  ]
+ },
+ {
+  "kana": "な",
+  "guess": "na",
+  "phonemes": [
+   "n",
+   "a"
+  ]
+ },
+ {
+  "kana": "に",
+  "guess": "ni",
+  "phonemes": [
+   "n",
+   "i"
+  ]
+ },
+ {
+  "kana": "ぬ",
+  "guess": "nu",
+  "phonemes": [
+   "n",
+   "u"
+  ]
+ },
+ {
+  "kana": "ね",
+  "guess": "ne",
+  "phonemes": [
+   "n",
+   "e"
+  ]
+ },
+ {
+  "kana": "の",
+  "guess": "no",
+  "phonemes": [
+   "n",
+   "o"
+  ]
+ },
+ {
+  "kana": "は",
+  "guess": "ha",
+  "phonemes": [
+   "w",
+   "a"
+  ]
+ },
+ {
+  "kana": "ひ",
+  "guess": "hi",
+  "phonemes": [
+   "h",
+   "i"
+  ]
+ },
+ {
+  "kana": "ふ",
+  "guess": "fu",
+  "phonemes": [
+   "f",
+   "u"
+  ]
+ },
+ {
+  "kana": "へ",
+  "guess": "he",
+  "phonemes": [
+   "e"
+  ]
+ },
+ {
+  "kana": "ほ",
+  "guess": "ho",
+  "phonemes": [
+   "h",
+   "o"
+  ]
+ },
+ {
+  "kana": "ば",
+  "guess": "ba",
+  "phonemes": [
+   "b",
+   "a"
+  ]
+ },
+ {
+  "kana": "び",
+  "guess": "bi",
+  "phonemes": [
+   "b",
+   "i"
+  ]
+ },
+ {
+  "kana": "ぶ",
+  "guess": "bu",
+  "phonemes": [
+   "b",
+   "u"
+  ]
+ },
+ {
+  "kana": "べ",
+  "guess": "be",
+  "phonemes": [
+   "b",
+   "e"
+  ]
+ },
+ {
+  "kana": "ぼ",
+  "guess": "bo",
+  "phonemes": [
+   "b",
+   "o"
+  ]
+ },
+ {
+  "kana": "ぱ",
+  "guess": "pa",
+  "phonemes": [
+   "p",
+   "a"
+  ]
+ },
+ {
+  "kana": "ぴ",
+  "guess": "pi",
+  "phonemes": [
+   "p",
+   "i"
+  ]
+ },
+ {
+  "kana": "ぷ",
+  "guess": "pu",
+  "phonemes": [
+   "p",
+   "u"
+  ]
+ },
+ {
+  "kana": "ぺ",
+  "guess": "pe",
+  "phonemes": [
+   "p",
+   "e"
+  ]
+ },
+ {
+  "kana": "ぽ",
+  "guess": "po",
+  "phonemes": [
+   "p",
+   "o"
+  ]
+ },
+ {
+  "kana": "ま",
+  "guess": "ma",
+  "phonemes": [
+   "m",
+   "a"
+  ]
+ },
+ {
+  "kana": "み",
+  "guess": "mi",
+  "phonemes": [
+   "m",
+   "i"
+  ]
+ },
+ {
+  "kana": "む",
+  "guess": "mu",
+  "phonemes": [
+   "m",
+   "u"
+  ]
+ },
+ {
+  "kana": "め",
+  "guess": "me",
+  "phonemes": [
+   "m",
+   "e"
+  ]
+ },
+ {
+  "kana": "も",
+  "guess": "mo",
+  "phonemes": [
+   "m",
+   "o"
+  ]
+ },
+ {
+  "kana": "や",
+  "guess": "ya",
+  "phonemes": [
+   "y",
+   "a"
+  ]
+ },
+ {
+  "kana": "ゆ",
+  "guess": "yu",
+  "phonemes": [
+   "y",
+   "u"
+  ]
+ },
+ {
+  "kana": "よ",
+  "guess": "yo",
+  "phonemes": [
+   "y",
+   "o"
+  ]
+ },
+ {
+  "kana": "ら",
+  "guess": "ra",
+  "phonemes": [
+   "r",
+   "a"
+  ]
+ },
+ {
+  "kana": "り",
+  "guess": "ri",
+  "phonemes": [
+   "r",
+   "i"
+  ]
+ },
+ {
+  "kana": "る",
+  "guess": "ru",
+  "phonemes": [
+   "r",
+   "u"
+  ]
+ },
+ {
+  "kana": "れ",
+  "guess": "re",
+  "phonemes": [
+   "r",
+   "e"
+  ]
+ },
+ {
+  "kana": "ろ",
+  "guess": "ro",
+  "phonemes": [
+   "r",
+   "o"
+  ]
+ },
+ {
+  "kana": "わ",
+  "guess": "wa",
+  "phonemes": [
+   "w",
+   "a"
+  ]
+ },
+ {
+  "kana": "ゐ",
+  "guess": "i",
+  "phonemes": [
+   "i"
+  ]
+ },
+ {
+  "kana": "ゑ",
+  "guess": "e",
+  "phonemes": [
+   "e"
+  ]
+ },
+ {
+  "kana": "を",
+  "guess": "o",
+  "phonemes": [
+   "o"
+  ]
+ },
+ {
+  "kana": "ん",
+  "guess": "N",
+  "phonemes": [
+   "N"
+  ]
+ },
+ {
+  "kana": "っ",
+  "guess": "Q",
+  "phonemes": [
+   "cl"
+  ]
+ },
+ {
+  "kana": "ー",
+  "guess": "-",
+  "phonemes": []
+ }
+]

@@ -1,0 +1,6 @@
+﻿{
+  "name": "libnpuprobe.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "NPU permission probe for HarmonyOS hiai/llm engine"
+}

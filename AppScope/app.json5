@@ -1,0 +1,16 @@
+{
+  /*
+   * 应用级配置。
+   * - bundleName 一旦上架就不能改，必须与 AppGallery Connect 上创建的应用包名一致。
+   * - icon 指向 $media:app_icon（AppScope/resources/base/media/app_icon.png，仓库已包含图标）。
+   * - versionCode 每次上架必须递增，versionName 是给人看的。
+   */
+  "app": {
+    "bundleName": "com.livetts.app",
+    "vendor": "vitsstudio",
+    "versionCode": 2000001,
+    "versionName": "2.0.1",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

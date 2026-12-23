@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>liveTTS</title>
+<link rel="stylesheet" href="./style.css">
+<script src="./lib/live2dcubismcore.min.js"></script>
+<script src="./lib/pixi.min.js"></script>
+<script src="./lib/cubism4.min.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="bubble" class="bubble hidden"><span id="bubble-text"></span></div>
+<div id="loading" class="loading">加载模型中…</div>
+<!-- 2026-12-12：model_data.js（10.08 MB 内嵌内置模型）已随内置角色一起删除。
+     本版 App 不再内置任何 Live2D 模型，空壳时 app.js 的 modelUri() 返回空串并跳过渲染；
+     角色卡导入后由 ArkTS 通过 window.vits.reloadModel(dataUrl) 注入。 -->
+<script src="./app.js"></script>
+</body>
+</html>

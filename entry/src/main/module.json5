@@ -1,0 +1,88 @@
+{
+  /*
+   * 模块配置（Stage 模型）。
+   *
+   * 页面入口：pages/Index（见 resources/base/profile/main_pages.json）
+   *
+   * 权限说明（上架为纯单机：断网下核心功能完整可用，免 ICP 备案）：
+   *   - GET_BUNDLE_INFO         查自身信息（system_grant）
+   *   - PUBLISH_AGENT_REMINDER  代理提醒（system_grant；AGC 开放能力已于 2026-11-30 审批通过）
+   *   - FILE_ACCESS_PERSIST     资源目录持久授权（user_grant）
+   *   - MICROPHONE              语音输入（user_grant）
+   *
+   * 已主动移除（2026-11-29，为「单机免备案」认定）：
+   *   - INTERNET                 天气服务前置要求，但天气会引入联网、破坏单机认定
+   *   - APPROXIMATELY_LOCATION / LOCATION   仅为天气查坐标
+   *   - READ_WRITE_DOWNLOAD_DIRECTORY  已实测无用：真正方案是 picker 的 DOWNLOAD
+   *                              模式（系统分配应用专属目录），不需要这条受限权限
+   *   - GET_NETWORK_INFO         从未用到
+   *
+   * 联网版（cloud flavor）单独分发、不进商店：它的清单是同目录的 module.cloud.json5
+   * （= 本文件 + ohos.permission.INTERNET），由 _tools\build.ps1 -Flavor cloud 在构建时
+   * 临时替换本文件，构建结束（无论成败）恢复本文件。构建后可用
+   * _tools\verify-build-flavor.ps1 断言商店版清单里没有 INTERNET。
+   *
+   * 注意 icon / startWindowIcon 指向 $media:app_icon，
+   * 实际文件在 AppScope/resources/base/media/app_icon.png（需自行放入，见 README）。
+   */
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "description": "$string:module_desc",
+    "mainElement": "EntryAbility",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:EntryAbility_label",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        "skills": [
+          {
+            "entities": [
+              "entity.system.home"
+            ],
+            "actions": [
+              "action.system.home"
+            ]
+          }
+        ]
+      }
+    ],
+    "requestPermissions": [
+      {
+        "name": "ohos.permission.GET_BUNDLE_INFO"
+      },
+      {
+        "name": "ohos.permission.PUBLISH_AGENT_REMINDER"
+      },
+      {
+        "name": "ohos.permission.FILE_ACCESS_PERSIST",
+        "reason": "$string:reason_file_persist",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:mic_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
+      },
+    ]
+  }
+}

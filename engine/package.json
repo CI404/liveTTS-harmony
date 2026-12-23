@@ -1,0 +1,11 @@
+{
+  "name": "ziyan-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "自研 2D/3D 角色渲染引擎（Live2D/Spine 之外的自主路线；首选 Inochi2D 格式）",
+  "scripts": {
+    "test": "node test/headless.mjs",
+    "serve": "node test/serve.mjs"
+  }
+}

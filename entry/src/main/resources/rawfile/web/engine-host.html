@@ -1,0 +1,3218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>liveTTS · engine-host</title>
+<!-- 复用旧页面的观感（深底 + 气泡样式）；本页不加载 app.js / pixi / model_data.js -->
+<link rel="stylesheet" href="./style.css">
+<style>
+  /* 引擎自己占满整块 Web，取景（viewHint）用 CSS 变换裁切，不改渲染尺寸 */
+  #stage-wrap {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #0E1016;
+  }
+  #stage {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+    /* 取景 = 引擎等比缩放（adapter.options.zoom）+ 这里只做竖直平移（bust 的顶端/底端锚定） */
+    transform-origin: 50% 50%;
+    transition: transform .18s ease;
+  }
+  #loading { max-width: 82vw; text-align: center; line-height: 1.5; }
+  /* Live2D Core 缺失/加载失败时的持久占位（非致命；3D / 语音照常） */
+  #l2d-notice {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    max-width: 76vw; padding: 14px 18px; border-radius: 14px;
+    background: rgba(20, 23, 32, .94); color: #EDEFF5;
+    border: 1px solid rgba(255, 255, 255, .18);
+    font: 13px/1.65 "HarmonyOS Sans", system-ui, sans-serif;
+    text-align: center; white-space: pre-line; z-index: 5;
+  }
+  #l2d-notice.hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="stage-wrap"><canvas id="stage"></canvas></div>
+<div id="bubble" class="bubble hidden"><span id="bubble-text"></span></div>
+<div id="loading" class="loading">初始化渲染引擎…</div>
+<div id="l2d-notice" class="hidden"></div>
+
+<!--
+  引擎单文件（另一代理产出，自动生成，勿手改）。
+  缺失时本页不白屏：显示可读占位 + 通过 vitsHost.onError('ENGINE:bundle-missing') 通知
+  ArkTS 回退到旧的 web/index.html。
+-->
+<script src="./engine.bundle.js"></script>
+
+<script>
+/*
+ * engine-host.html —— 「自研引擎」宿主页（ArkTS ⇄ 引擎 的网页侧桥）。
+ *
+ * 和旧 index.html + app.js 的关系：
+ *   - 旧页面：PixiJS + 官方 cubism4 运行时，ArkTS 调 window.vits.*；
+ *   - 本页：自研引擎（window.ZiYanEngine，另一代理产出的单文件 bundle）+
+ *     WebGL 渲染器 + Live2DAdapter，ArkTS 调 window.ZiYanHost.*（EngineBridge.ets）。
+ *   - 为了「页面上其余旧逻辑不感知切换」，本页**同时**提供一份最小的 window.vits 兼容垫片
+ *     （气泡 / 情绪 / 口型），所以 Index.ets 里的气泡、包络推送不用改两套。
+ *
+ * 关键设计（都来自 docs/PERF_KIRIN.md §8 与 docs/LIVE2D_RUNTIME.md）：
+ *   1. 一个 canvas 只能拿一种上下文 → 有 WebGL 时传 allowNo2d:true，出图只走 adapter.submitMesh(renderer)；
+ *      WebGL 不可用时才让适配器自己拿 2d 上下文走 adapter.render()（降级，不白屏）。
+ *   2. Core 由 App 侧选择后交给本页（`setCoreSource` / `loadLive2D({coreSource})`）：
+ *      cloud 版给 rawfile 路径（./lib/live2dcubismcore.r5.min.js），商店版（local）给 ArkTS
+ *      从 Download/com.livetts.app/mods/ 读出来的文本（{type:'text'}）。都没有时显示
+ *      持久占位提示，不致命、不回退旧页面，3D / 语音照常。
+ *   3. 口型：ArkTS 把整段包络一次性推过来（performance.now() 自推进），不是每 40ms 一次 ——
+ *      旧路径实测「播放期间 ArkTS 定时器被 AudioRenderer 饿死」，逐帧推送等于嘴不动。
+ *   4. 任何一步失败（bundle 缺失 / Core 缺失 / init 抛错 / load 抛错）都要
+ *      ① 页面上显示可读占位 ② vitsHost.onError('ENGINE:...') 让 ArkTS 自动回退旧页面。
+ */
+(function () {
+  'use strict';
+
+  var loadingEl = document.getElementById('loading');
+  var noticeEl = document.getElementById('l2d-notice');
+  var bubbleEl = document.getElementById('bubble');
+  var bubbleText = document.getElementById('bubble-text');
+  var canvas = document.getElementById('stage');
+
+  /** 引擎命名空间（由 engine.bundle.js 挂到 window.ZiYanEngine） */
+  var Z = window.ZiYanEngine || null;
+  var renderer = null;   // 自研 WebGL 渲染器（createRenderer 失败时为 null）
+  var adapter = null;    // 当前渲染后端（Live2DAdapter 或 PmxAdapter，同一时刻只有一个）
+  var bus = null;        // ParameterBus（引擎的参数唯一真源）
+  /**
+   * 当前后端类型：'live2d' | 'pmx'（2026-12-12 加入 PMX/MMD）。
+   *
+   * 为什么需要显式记账而不是只看 adapter.name：
+   *  - 切后端时要 dispose 旧适配器、重建新适配器，而两者共享同一个 canvas/WebGL 渲染器；
+   *  - 取景/手势/尺寸三条路径对 2D 与 3D 的处理不同（见 applySize / applyViewHint 注释）。
+   */
+  var backendKind = 'live2d';
+  /** PMX 适配器实例（backendKind === 'pmx' 时与 adapter 是同一个对象；便于快速判空） */
+  var pmxAdapter = null;
+  /**
+   * PMX 的 VMD 播放状态机（无 PMX 时为 'none'）。
+   *
+   * 动作播完**不能硬复位**（用户 2026-12-12 反馈「啪一下弹回初始姿势」）：
+   *   main    → 一次性动作播放中
+   *   fadeIn  → 一次性动作播完，0.35s 内从「结束姿势」淡入循环动作（Idle）的当前帧
+   *   loop    → 循环动作稳定播放
+   *   fadeOut → 没有循环动作 / 显式 stop：0.35s 内从当前姿势淡回绑定姿势
+   *   idle    → 已回到绑定姿势，什么都不做
+   */
+  var pmxAnim = {
+    mode: 'none',
+    main: null,          // VmdPlayer：一次性动作
+    loop: null,          // VmdPlayer：循环动作
+    fadeDur: 0.35,       // 淡入/淡出时长（秒）——用户验收要求 0.35s
+    fadeT: 0,
+    /** 循环动作的独立时间轴（秒）：一次性动作播放期间也在走，所以淡入时不必回第 0 帧 */
+    loopClock: 0,
+    fromRot: null,       // 淡入/淡出起点：骨骼局部四元数快照（skeleton.localRot 的副本）
+    fromTrans: null,     // 淡入/淡出起点：骨骼局部位移快照
+    fromMorph: null,     // 淡入/淡出起点：morph 权重快照
+    boneCount: 0,
+    morphCount: 0,
+    prevRot: null,       // 上一帧姿势（算相邻帧跳变用）
+    prevPos: null,       // 上一帧蒙皮顶点位置（算顶点位移用，测量时可关）
+    measureVertices: false,
+    totalFrames: 0,
+    metrics: [],         // 最近 600 帧：{ frame, mode, maxAngleDeg, maxVertexDisp }
+    maxJumpDeg: 0,       // 记录期内最大的相邻帧骨骼夹角（度）
+    maxVertexDisp: 0,    // 记录期内最大的相邻帧顶点位移（MMD 单位；×80 ≈ mm）
+    label: ''            // 当前模型/动作的简短标识（日志用）
+  };
+
+  /** 背景色：和 ArkTS 主题一致（引擎只认 #rgb/#rrggbb，所以用不透明深色） */
+  var BACKGROUND = '#0e1016';
+  /**
+   * dpr 上限：**必须跟旧页面一致**。
+   *
+   * 旧页面 `web/app.js` 是 `resolution: window.devicePixelRatio || 2`（本机 dpr = 3），
+   * 以前这里图省电钳到 1.5，代价是**画面比原版糊一半**：模型贴图里 1 texel 宽的细笔画
+   * （嘴线、下巴描边、睫毛、蕾丝边、发丝高光）在 1.5x 后备缓冲上落到亚像素，栅格化时
+   * 被间歇覆盖 → 合成器再 2x 放大后就是肉眼可见的**虚线段/麻点**（真机 A/B 2026-12-12 实测：
+   * 嘴线、下颌、脸颊发丝全是虚线；本地把同一帧按半分辨率渲染再 2x 上采样可稳定复现）。
+   * 所以这里按「与原版 App 视觉一致」优先，钳到 3（再高对 2D 角色没有收益，只会烧带宽）。
+   * 性能仍由 `configurePerf({dprMax})` 兜底：真机 60fps 不达标时先降这个值再谈别处。
+   */
+  var DPR_MAX = 3;
+  /**
+   * Cubism Core 来源（相对本页的路径 / 文本）。
+   *
+   * 引擎不分发 Core，由 App 侧（EngineBridge → Live2DCore）选择后经 setCoreSource 注入。
+   * ⚠️ 但版本有硬要求：适配器要 `Model.getRenderOrders()`（Core R5+ 才有）。
+   * 默认值只为直接打开本页（无 ArkTS 桥）时兜底；正常路径由 ArkTS 在 loadLive2D 前设置。
+   */
+  var CORE_PATH_DEFAULT = './lib/live2dcubismcore.min.js';
+  var corePath = CORE_PATH_DEFAULT;
+  /** 当前 Core 来源：{type:'path',path} | {type:'text',text}（ArkTS setCoreSource 注入） */
+  var coreSource = { type: 'path', path: CORE_PATH_DEFAULT };
+
+  /*
+   * 取景参数：**逐字对齐旧页面 `web/app.js` 的 computeBase()**（那边是验证过能正确显示的
+   * 唯一基准，别在这里发明新档位；要调先改 app.js 再同步过来）。
+   *
+   *   full  → 整幅立绘完整可见：纵向居中 + 四周留边（占视口 FULL_PAD）
+   *   bust  → 半身取景：半身像 canvas 按高填满屏幕、底边贴屏幕底；
+   *           全身立绘（canvas 高/宽 ≥ FULLBODY_ASPECT）放大后只取画布上部
+   *   auto  → 旧 app.js 的 normalizeHint 把「非 full」一律当 bust（bust 内部再按画布比例分档）
+   */
+  var FULL_PAD = 0.92;          // full：模型占视口的比例（四周留边的量）
+  var FULLBODY_ASPECT = 1.65;   // canvas 高/宽 ≥ 此值 → 判定为「全身立绘」
+  var BUST_CROP_H = 0.55;       // 全身立绘按半身取景时，可见画布高度占比
+  var BUST_CROP_TOP = 0.02;     // 画布顶部距屏幕顶部保留的间距（占视口高度）
+  /** 取景档位常量（与旧 app.js 的 VIEW_HINT_BUST / VIEW_HINT_FULL 同名同义） */
+  var VIEW_HINT_BUST = 'bust';
+  var VIEW_HINT_FULL = 'full';
+
+  var booted = false;        // 适配器 init 完成（可以 load 模型）
+  var loading = false;       // 正在 load 模型
+  var pendingLoad = null;    // 等当前 load 完成后再执行的最新一次 Live2D 请求
+  var pendingPmx = null;     // 等当前 load 完成后再执行的最新一次 PMX 请求（与 pendingLoad 互斥）
+  var loadGen = 0;           // 切卡代次：旧的 load 回调不能覆盖新的
+  /**
+   * 最近一次「成功加载完成」的模型，供 WebGL 上下文丢失/恢复后重放：
+   *   { kind:'live2d', cfg } | { kind:'pmx', cfg }
+   * 为什么存 cfg：Live2D 的 model3Path 是内联 data URL、PMX 的字节在 window.__ZIYAN_PMX_DATA，
+   * 恢复时不需要 ArkTS 重推几十 MB，直接 requestLoad / requestLoadPmx 同一份配置即可。
+   */
+  var lastModel = null;
+  /** WebGL 上下文丢失/恢复（切卡黑屏加固：资源回收 + 能真正重初始化） */
+  var ctxLostAt = 0;
+  var ctxRecovering = false;
+  var currentHint = 'auto';
+  /**
+   * 用户手势的累积变换（与旧 app.js 的 `view` 同名同义）：
+   *   scale = 双指/滚轮缩放倍数；offX/offY = 单指拖动产生的**屏幕像素**位移。
+   * 基准取景由 applyViewHint() 按 canvasinfo 算，这两层是相乘/相加的关系。
+   */
+  var view = { scale: 1, offX: 0, offY: 0 };
+  /** 缩放钳位（旧 app.js 同值：0.4 ~ 4.0） */
+  var MIN_SCALE = 0.4;
+  var MAX_SCALE = 4.0;
+  /**
+   * **PMX（3D）的缩放钳位**：比 2D 的 0.4~4.0 窄一档。
+   *
+   * 为什么 3D 要单独一套：auto-fit 已经把整模型塞进视口 88%，再缩到 0.55 倍时角色只剩
+   * 一小团（真机上等于「看不见了」）；而放大到 3.2 倍时正交投影的像素已经明显拉糊。
+   * 这两个数只影响**手感**，真正的硬兜底在 PmxAdapter.setViewTransform（0.2~8）。
+   */
+  var PMX_MIN_SCALE = 0.55;
+  var PMX_MAX_SCALE = 3.2;
+  /**
+   * PMX 平移上限（占视口比例）：拖到 ±80% 视口就停。
+   * 不设上限时一次快速滑动就能把角色推出屏幕，之后既没有「回正」入口也没有边界提示，
+   * 用户会以为模型没了（2D 后端保留了旧行为，因为它的 offset 会被 auto-fit 重新夹住）。
+   */
+  var PMX_PAN_LIMIT = 0.8;
+  /** 长按判定（旧 app.js 是 450ms；宿主页沿用原值 650ms，改这里即可对齐） */
+  var LONG_PRESS_MS = 650;
+  var failOnce = false;      // 致命错误只上报一次（避免刷屏/反复触发回退）
+  var fatalHit = false;      // 已经致命错误：每帧工作全停
+
+  var frameStats = { frames: 0, fps: 0, avgMs: 0, drawn: 0, triangles: 0, mode: 'none', backend: 'live2d' };
+  /** 最近一次加载/渲染的自检快照（真机上靠 `ZiYanHost.coverProbe()` 回读） */
+  var coverProbe = { lastPmx: null, lastLive2d: null };
+  var lastNow = 0, statAcc = 0, statN = 0;
+  /** tick 连续失败次数（渲染循环自己不静默停死，见 startLoop 的注释） */
+  var frameErrors = 0;
+
+  // 口型包络（自推进）
+  var lipEnv = null, lipStepMs = 20, lipStart = 0;
+
+  // 眨眼状态机（与引擎 Engine.tick 的自动眨眼一致的参数：2.5~5.5s 一次、单次约 120ms）
+  var blink = { next: 2.5 + Math.random() * 3, phase: -1 };
+
+  // 情绪：几秒后回到 neutral（与旧 app.js 的 moodFrames=180 同量级）
+  var moodUntil = 0;
+
+  /**
+   * 语义情绪（2026-12-15，Live2D setEmotion）：
+   *   - vits.setEmotion / ZiYanHost.setEmotion / tap / bus.mood 都汇聚到 setEmotion()；
+   *   - 非 neutral 默认保持 3000ms（EMOTION_HOLD_MS）后自动回 neutral（与 moodUntil 同量级）；
+   *   - PMX 后端同样支持 setEmotion（2026-12-17）→ 走 PmxAdapter 的多 morph 语义情绪；无对应 morph 才返回 false；
+   *   - bus.mood 的 5 词表（angry/shy/happy/sad/neutral）→ 语义情绪（shy → blush）。
+   */
+  var EMOTION_HOLD_MS = 3000;
+  var EMOTION_NAMES = ['neutral', 'happy', 'angry', 'sad', 'surprised', 'blush', 'tear', 'blink', 'smile'];
+  var EMOTION_ALIASES = { shy: 'blush', joy: 'happy', fun: 'happy', surprise: 'surprised', normal: 'neutral', none: 'neutral' };
+  var MOOD_TO_EMOTION = { neutral: 'neutral', happy: 'happy', sad: 'sad', angry: 'angry', shy: 'blush' };
+  var emotion = { name: 'neutral', weight: 1, until: 0 };
+  var lastBusMood = '';
+
+  // 视线：手指离开后回正
+  var lookUntil = 0;
+
+  // ---- 与 ArkTS 通信 ----
+
+  /** 调 ArkTS 侧的 javaScriptProxy（window.vitsHost，见 Index.ets 的 Web.javaScriptProxy） */
+  function callHost(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    try {
+      if (window.vitsHost && typeof window.vitsHost[name] === 'function') {
+        window.vitsHost[name].apply(window.vitsHost, args);
+      }
+    } catch (e) { /* 桥接失败不能让页面崩 */ }
+  }
+
+  function shorten(s) {
+    var t = String(s == null ? '' : s).replace(/[\r\n]+/g, ' ');
+    return t.length > 200 ? t.slice(0, 200) + '…' : t;
+  }
+
+  /**
+   * 把一行**非致命**诊断回传 ArkTS（`vitsHost.onDiag` → `files/diag.log`）。
+   *
+   * 为什么单独开一条通道：真机上连不了 devtools，而 PMX 的贴图报告 / 本帧提交统计
+   * 只有在页面里才拿得到。onError 是「引擎挂了 → 回退旧页面」的语义，不能拿来传数据。
+   * 桥不存在时静默跳过（PC 上直接开这个 html 也不会报错）。
+   */
+  function hostDiagAs(prefix, tag, text) {
+    try {
+      callHost('onDiag', prefix + '[' + tag + '] ' + (text == null ? '' : String(text)));
+    } catch (e) { /* 诊断失败不能影响渲染 */ }
+  }
+
+  function hostDiag(tag, text) {
+    hostDiagAs('pmx', tag, text);
+  }
+
+  /**
+   * 渲染器一句摘要（切卡资源回收 / 上下文丢失的取证主入口）：
+   *   kind=webgl2 verts=NN/NN tex=N texMB=N dropped=N missingTex=N texUpFail=N oversized=N ctxLost=0
+   * `verts` 是全局顶点流已占用的 slot 数（上限 maxVertices）：旧实现跨切卡只增不减，
+   * 越过上限后 `dropped` 开始涨 → 模型整块消失。
+   */
+  function rendererBrief() {
+    try {
+      if (!renderer || typeof renderer.getInfo !== 'function') { return 'renderer=none'; }
+      var ri = renderer.getInfo();
+      var rs = ri.stats || {};
+      var lost = 0;
+      try { lost = (renderer.isContextLost && renderer.isContextLost()) ? 1 : 0; } catch (e) { lost = -1; }
+      return 'kind=' + ri.kind + ' verts=' + ri.vertices + '/' + ri.maxVertices
+        + ' tex=' + ri.textures + ' texMB=' + (Math.round((rs.textureBytes || 0) / 1048576 * 10) / 10)
+        + ' dropped=' + (rs.dropped || 0) + ' missingTex=' + (rs.missingTexture || 0)
+        + ' texUpFail=' + (rs.textureUploadErrors || 0) + ' oversized=' + (rs.textureOversize || 0)
+        + ' ctxLost=' + lost;
+    } catch (e) {
+      return 'renderer-brief-failed ' + shorten(e && e.message ? e.message : e);
+    }
+  }
+
+  /** 致命错误：占位可读 + 通知 ArkTS 回退旧页面（只报一次） */
+  function fatal(stage, err) {
+    var msg = shorten(err && err.message ? err.message : err);
+    window.__ZIYAN_ENGINE_ERROR__ = stage + ': ' + msg;
+    ZiYanHost.error = stage + ': ' + msg;
+    // 致命错误后停止每帧工作：继续跑只会把同一个异常刷几十遍，并把日志/状态条冲掉
+    fatalHit = true;
+    loadingEl.classList.remove('hidden');
+    loadingEl.textContent = '引擎不可用（' + stage + '）：' + msg;
+    if (failOnce) { return; }
+    failOnce = true;
+    callHost('onError', 'ENGINE:' + stage + ':' + msg);
+  }
+
+  // ---- Live2D Core 来源 / 非致命占位（2026-12-14 最终口径 v2） ----
+
+  /**
+   * 归一化 ArkTS 传进来的 Core 来源：
+   *   { type:'path'|'file'|'url', path|url }
+   *   { type:'text'|'code'|'js', text|code }
+   * 其它一律返回 null（失败只影响 Live2D，不影响已加载的 3D/语音）。
+   */
+  function normalizeHostCoreSource(raw) {
+    if (!raw || typeof raw !== 'object') { return null; }
+    var type = typeof raw.type === 'string' ? raw.type.toLowerCase() : '';
+    if (type === 'path' || type === 'file' || type === 'url') {
+      var p = typeof raw.path === 'string' && raw.path.length > 0 ? raw.path
+        : (typeof raw.url === 'string' ? raw.url : '');
+      if (!p) { return null; }
+      return { type: 'path', path: p };
+    }
+    if (type === 'text' || type === 'code' || type === 'js') {
+      var t = typeof raw.text === 'string' ? raw.text
+        : (typeof raw.code === 'string' ? raw.code : '');
+      if (!t) { return null; }
+      return { type: 'text', text: t };
+    }
+    return null;
+  }
+
+  /** 设置宿主页当前 Core 来源（ArkTS：rawfile 传 path，mods 传 text）；返回是否接受 */
+  function setHostCoreSource(raw) {
+    var s = normalizeHostCoreSource(raw);
+    if (!s) { return false; }
+    var label = (raw && typeof raw.label === 'string' && raw.label.length > 0) ? raw.label : '';
+    coreSource = s;
+    if (s.type === 'path') {
+      corePath = s.path;
+      ZiYanHost.coreSourceType = 'path';
+      ZiYanHost.coreLabel = label || s.path;
+    } else {
+      // 不把 230KB 源码打到日志/状态里，只留长度
+      corePath = 'inline:text(' + s.text.length + ' chars)';
+      ZiYanHost.coreSourceType = 'text';
+      ZiYanHost.coreLabel = label || corePath;
+    }
+    ZiYanHost.corePath = corePath;
+    hostDiagAs('core', 'source', 'type=' + s.type + ' label=' + ZiYanHost.coreLabel
+      + (s.type === 'text' ? ' chars=' + s.text.length : ''));
+    return true;
+  }
+
+  /** 显示持久占位说明（Live2D 不可用；不致命） */
+  function showLive2DNotice(text) {
+    var msg = shorten(text);
+    if (noticeEl) {
+      noticeEl.textContent = msg;
+      noticeEl.classList.remove('hidden');
+    }
+    ZiYanHost.notice = msg;
+    hostDiagAs('live2d', 'notice', msg);
+  }
+
+  function hideLive2DNotice() {
+    if (noticeEl) { noticeEl.classList.add('hidden'); }
+    ZiYanHost.notice = null;
+  }
+
+  /**
+   * Live2D 后端不可用（Core 太旧 / 模型加载失败 / Core 执行失败）：
+   *   - 只显示持久占位说明 + 写 diag；
+   *   - **不调用 fatal / onError**（不触发回退旧页面，不置 fatalHit）；
+   *   - 不阻塞后续切 PMX 卡 / 语音 / 对话。
+   */
+  function live2dUnavailable(stage, err) {
+    var msg = shorten(err && err.message ? err.message : err);
+    loading = false;
+    ZiYanHost.error = null;
+    showLive2DNotice('Live2D 外观暂不可用（' + stage + '）：' + msg);
+    hostDiagAs('live2d', 'unavailable', stage + ' ' + msg);
+  }
+
+  // ---- 宿主页 API（ArkTS 通过 EngineBridge 调用；也供 devtools 手工验证） ----
+
+  /**
+   * 播一个动作组（组名不存在就静默跳过，返回 false）。
+   * 组名约定与旧 app.js 一致：Idle / TapHead / TapBody。
+   *
+       * ⚠️ 轻点类动作必须 `loop:false`：部分模型的 motion3 是 `Meta.Loop=true`（从游戏里
+   * 提取出来的**片段**，首尾姿势差 11°，不是无缝循环）。不传 loop 就按循环播 ——
+   * 播到 4.7s 末点直接回绕到第 0 帧（真机实测单帧跳 11.2°），正是用户说的
+   * 「动作播完立刻弹回第一帧」。引擎侧对非循环动作到末点会做 0.35s 淡出
+   * （见 live2d.js `_beginStopFade`），所以这里只需保证「一次性动作」标记正确。
+   *
+   * @param {string} name 组名
+   * @param {{index?:number, fadeIn?:number, fadeOut?:number, loop?:boolean}} [opts]
+   */
+  function playMotionGroup(name, opts) {
+    try {
+      if (!adapter || typeof adapter.playMotion !== 'function') { return false; }
+      var groups = (adapter.getAnimInfo && adapter.getAnimInfo().groups) || null;
+      if (groups && groups.indexOf(name) < 0) { return false; }
+      var o = opts || {};
+      adapter.playMotion(name, o.index, {
+        fadeIn: typeof o.fadeIn === 'number' ? o.fadeIn : 0.25,
+        fadeOut: typeof o.fadeOut === 'number' ? o.fadeOut : 0.35,
+        // 只有显式要循环的才循环（Idle 用）；轻点头/身一律一次性
+        loop: o.loop === true
+      });
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /**
+   * 轻点：头/身分别对应 TapHead / TapBody（旧版行为）+ 部位相关的轻微 Live2D 表情。
+   *   - 头：优先 TapHead（缺组退回 TapBody），附带 smile（权重 0.65，3s 自动回 neutral）；
+   *   - 身：优先 TapBody（缺组退回 TapHead），附带 surprised（权重 0.5，3s 自动回 neutral）。
+   * 动作组缺失仍静默跳过（只出表情）；已有 650ms 长按 / tap 判定逻辑不变。
+   */
+  function playTapMotion(zone) {
+    var isHead = zone === 'head';
+    var played = isHead ? playMotionGroup('TapHead') : playMotionGroup('TapBody');
+    if (!played) { played = isHead ? playMotionGroup('TapBody') : playMotionGroup('TapHead'); }
+    // 部位 → 轻微表情（Live2D 专属；PMX 走 poke，不在这里设表情）
+    if (backendKind === 'live2d') {
+      if (isHead) { setEmotion('smile', 0.65); }
+      else { setEmotion('surprised', 0.5); }
+    }
+    return played;
+    // 动作播完的收尾由引擎负责：0.35s 淡出（姿势按权重插值回绑定姿势，不再硬切）。
+    // 若该模型的 Idle 动作本身首尾无跳变（可无缝循环），引擎会在这之后自动淡入
+    // Idle 并沿它自己的时间轴继续走（宿主页载入模型时已 setAutoIdle(true)）；
+       // 某些模型的 Idle 首尾差 30°、MouthForm 差 2，循环会引入新的跳变 → 引擎判定为
+    // 不可循环，收尾停在绑定姿势（与旧版一致）。
+  }
+
+  /**
+   * **PMX 的骨骼触碰**（点头/身 → 有反应）。
+   *
+   * 与 Live2D 的 `playTapMotion` 并列：PMX 卡一般没有 TapHead/TapBody 动作（我们的卡
+   * 连 VMD 都没有），以前点上去完全没反馈。现在转为「通用骨骼触碰」：引擎的待机层
+   * （`src/anim/idle-pose.js` 的 `poke()`）按语义骨名做一次 0.4s 的点头+侧摆 / 上身前后倾，
+   * 并且**叠加在待机姿势上**（不是覆盖一层新姿势）。
+   *
+   * @param {string} zone 'head' | 'body'（与 zoneOf 的分区同名）
+   * @param {string} [source] 取证用：'tap'（真机点击）/ 'api'（排障手动调）
+   * @returns {boolean} 是否真的触发了（非 PMX / 无对应骨 / 待机让位中 → false）
+   */
+  function pmxPoke(zone, source) {
+    try {
+      if (backendKind !== 'pmx' || !pmxAdapter || typeof pmxAdapter.poke !== 'function') { return false; }
+      var ok = pmxAdapter.poke(zone) === true;
+      // 2026-12-17：触摸同时带一点语义情绪（与 Live2D Tap 的 smile/surprised 同量级），3s 自动淡回 neutral
+      if (ok) {
+        if (zone === 'head') { setEmotion('smile', 0.65); }
+        else if (zone === 'body') { setEmotion('surprised', 0.45); }
+      }
+      // 真机取证：每次点击留一行（diag.log 回读；同时给 PC 自动化留内存日志）
+      try {
+        if (!window.__ZIYAN_POKE_LOG__) { window.__ZIYAN_POKE_LOG__ = []; }
+        window.__ZIYAN_POKE_LOG__.push({ zone: zone, ok: ok, source: source || 'tap', t: Math.round(performance.now()) });
+        if (window.__ZIYAN_POKE_LOG__.length > 50) { window.__ZIYAN_POKE_LOG__.shift(); }
+      } catch (e2) { /* 忽略 */ }
+      hostDiag('poke', 'zone=' + zone + ' source=' + (source || 'tap') + ' ok=' + (ok ? 1 : 0));
+      return ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * 手势收尾取证（真机唯一能回读的通道：`vitsHost.onDiag` → `files/diag.log`）。
+   * 拖动/捏合结束时打一行相机状态，PC 上无法连 devtools 也能核对「模型到底被平移/缩放了多少」。
+   */
+  function pmxGestureDiag(kind, dx, dy) {
+    try {
+      if (backendKind !== 'pmx' || !pmxAdapter || typeof pmxAdapter.getViewTransform !== 'function') { return; }
+      var v = pmxAdapter.getViewTransform() || {};
+      var cam = v.camera || {};
+      hostDiag(kind, 'dx=' + Math.round(dx || 0) + ' dy=' + Math.round(dy || 0)
+        + ' scale=' + (Math.round((v.scale || 1) * 1000) / 1000)
+        + ' pan=(' + Math.round(v.panX || 0) + ',' + Math.round(v.panY || 0) + ')'
+        + ' cam=(cx ' + Math.round(cam.cx || 0) + ' cy ' + Math.round(cam.cy || 0)
+        + ' ortho ' + (Math.round((cam.orthoScale || 0) * 1000) / 1000) + ')'
+        + ' view=' + (frameStats.viewW || 0) + 'x' + (frameStats.viewH || 0));
+    } catch (e) { /* 取证失败不影响手势 */ }
+  }
+
+  /** 载入后是否自动播待机动作（默认关：对齐原版；见调用处注释） */
+  var IDLE_ON_LOAD = false;
+
+  var ZiYanHost = {
+    /** 页面/适配器是否就绪（ArkTS 用它判断能不能立刻注入模型） */
+    ready: false,
+    /** 最近一次致命错误（没有就是 null） */
+    error: null,
+    /** 引擎版本（来自 bundle） */
+    version: null,
+    /** 当前后端：'live2d' | 'pmx'（2026-12-12 加 PMX/MMD） */
+    backend: 'live2d',
+    /** 本次实际使用的 Cubism Core 路径（相对本页；排障用） */
+    corePath: CORE_PATH_DEFAULT,
+    /** 当前 Core 来源类型：'path'（rawfile 内置）| 'text'（mods 用户 Core，ArkTS 文本注入） */
+    coreSourceType: 'path',
+    /** 当前 Core 来源的简短标签（排障/设置回读用） */
+    coreLabel: '',
+    /** 当前 Live2D 占位提示（没有就是 null；测试/排障可读） */
+    notice: null,
+
+    /**
+     * 设置 Cubism Core 来源（ArkTS 在 loadLive2D 之前调用）。
+     *   { type:'path', path:'./lib/live2dcubismcore.r5.min.js' }
+     *   { type:'text', text:'<230KB 源码>', label:'live2dcubismcore.r5.min.js' }
+     * @returns 是否接受（非法来源返回 false，不抛错）
+     */
+    setCoreSource: function (source) {
+      return setHostCoreSource(source);
+    },
+
+    /** 显示 Live2D 不可用占位（Core 缺失/读取失败；非致命，3D/语音照常） */
+    showLive2DNotice: function (text) {
+      showLive2DNotice(text);
+    },
+
+    hideLive2DNotice: function () {
+      hideLive2DNotice();
+    },
+
+    /**
+     * 挂载：建渲染器 + 适配器。页面启动时自动调用一次；
+     * ArkTS 也可显式再调（例如之后想做「热切换后端」）。
+     * @param {{dprMax?:number, background?:string}} cfg
+     * @returns {Promise<void>}
+     */
+    mount: function (cfg) {
+      return doMount(cfg || {});
+    },
+
+    /**
+     * **统一外观加载入口**（ArkTS 的 EngineBridge 只用这一个）：
+     *   { type:'pmx', baseDir, viewHint, modelName, textures }  → PMX/MMD 3D
+     *   { type:'live2d' | 缺省, model3Path, viewHint, corePath } → 原 Live2D 路径
+     *
+     * PMX 的字节/贴图/动作不在参数里传（几十 MB 字符串塞进一次调用太脆弱），
+     * 而是由 ArkTS 先分块写进 window.__ZIYAN_PMX_DATA，这里只带元信息。
+     */
+    loadModel: function (cfg) {
+      var c = cfg || {};
+      if (c.type === 'pmx') { requestLoadPmx(c); return; }
+      requestLoad({
+        model3Path: c.model3Path || c.path,
+        viewHint: c.viewHint,
+        coreSource: c.coreSource,
+        corePath: c.corePath,
+        paramMap: c.paramMap,
+        params: c.params
+      });
+    },
+
+    /** 停止 PMX 动作：**淡出 0.35s** 回绑定姿势（不是 resetBones 硬切） */
+    stopPmxAnim: function () {
+      pmxAnimStop();
+    },
+
+    /**
+     * **通用骨骼触碰**（PMX 3D）：点头/身 → 待机层做一次 0.4s 回弹。
+     * 非 PMX 后端返回 false（Live2D 走 TapHead/TapBody 动作，不在这里）。
+     * @param {'head'|'body'} zone
+     * @returns {boolean}
+     */
+    pokeBone: function (zone) {
+      return pmxPoke(zone, 'api');
+    },
+
+    /** 3D 相机视图快照（拖动/捏合排障与真机取证；非 PMX 返回 null） */
+    pmxView: function () {
+      try {
+        if (backendKind === 'pmx' && pmxAdapter && typeof pmxAdapter.getViewTransform === 'function') {
+          return pmxAdapter.getViewTransform();
+        }
+      } catch (e) { /* 忽略 */ }
+      return null;
+    },
+
+    /**
+     * 显式应用 v3 materials.json 的提示（默认关；load 时不会自动隐藏/改深度桶）。
+     * @param {{hidePatterns?:boolean, hiddenByDefault?:boolean, depthHints?:boolean}} mode
+     * @returns {object|null} 适配器返回的应用摘要；非 PMX / 无烘焙材质返回 null
+     */
+    applyBakedMaterialHints: function (mode) {
+      try {
+        if (pmxAdapter && typeof pmxAdapter.applyBakedMaterialHints === 'function') {
+          return pmxAdapter.applyBakedMaterialHints(mode || {});
+        }
+      } catch (e) { /* 显式提示失败不影响渲染 */ }
+      return null;
+    },
+
+    /** PMX 动作快进/跳转（测试与排障用；单位秒） */
+    pmxSeek: function (sec) {
+      if (pmxAnim.mode === 'main' && pmxAnim.main) { pmxAnim.main.seek(sec); return true; }
+      if (pmxAnim.loop) { pmxAnim.loop.seek(sec); return true; }
+      return false;
+    },
+
+    /**
+     * PMX 动作状态 + 相邻帧姿势差记录（验收/排障入口，返回最近 120 帧）。
+     * 真机上看不到 console 时，靠这一份 JSON 回读「动作结束前后有没有跳变」。
+     */
+    pmxAnimState: function () {
+      var mk = function (p) {
+        if (!p) { return null; }
+        var s = p.getState();
+        return {
+          playing: s.playing, time: s.time, duration: s.duration, frame: s.frame,
+          loop: s.loop, boneTracks: s.boneTracks, boneMatched: s.boneMatched,
+          morphTracks: s.morphTracks, morphMatched: s.morphMatched,
+          warnings: (s.warnings || []).slice(0, 3)
+        };
+      };
+      return {
+        mode: pmxAnim.mode,
+        label: pmxAnim.label,
+        fadeT: Math.round(pmxAnim.fadeT * 1000) / 1000,
+        fadeDur: pmxAnim.fadeDur,
+        loopClock: Math.round(pmxAnim.loopClock * 1000) / 1000,
+        totalFrames: pmxAnim.totalFrames,
+        maxJumpDeg: pmxAnim.maxJumpDeg,
+        maxVertexDisp: pmxAnim.maxVertexDisp,
+        measureVertices: pmxAnim.measureVertices,
+        main: mk(pmxAnim.main),
+        loop: mk(pmxAnim.loop),
+        metrics: pmxAnim.metrics.slice(-120)
+      };
+    },
+
+    /** 打开/关闭「顶点位移」测量（默认关：每帧复制全模型顶点，只在验收时开） */
+    pmxMeasure: function (on) {
+      pmxAnim.measureVertices = on === true;
+      pmxAnim.prevPos = null;
+      return pmxAnim.measureVertices;
+    },
+
+    /**
+     * **动作结束衔接验收**（固定 30fps 步进，与屏幕帧率无关）。
+     *
+     * 把一次性动作 seek 到「结束前 preFrames 帧」，然后按 1/30s 一步步走完
+     * 结束 + 淡入/淡出 + postFrames 帧，每步记录相邻帧最大骨骼夹角与顶点位移。
+     * 返回 { seamAngle, preMaxAngle, postMaxAngle, seamVertexDisp, preMaxVertexDisp,
+     *        postMaxVertexDisp, mode, frames }，供断言/写报告。
+     *
+     * 为什么不用屏幕 rAF 计时：headless/SwiftShader 只有 ~10fps，相邻帧 dt 变大，
+     * 会把「正常动作速度」误判成跳变；固定 30fps 才能复现真机上的表现。
+     */
+    pmxFadeTest: function (preFrames, postFrames, loopClock) {
+      var a = pmxAdapter;
+      if (!a || !pmxAnim.main) {
+        return { ok: false, error: 'pmxFadeTest 需要处于 PMX main 模式（卡片没有一次性动作？）' };
+      }
+      var pre = (typeof preFrames === 'number' && preFrames > 0) ? Math.round(preFrames) : 20;
+      var post = (typeof postFrames === 'number' && postFrames > 0) ? Math.round(postFrames) : 20;
+      var step = 1 / 30;
+      var dur = pmxAnim.main.getState().duration;
+      if (!(dur > 0)) { return { ok: false, error: '动作时长为 0' }; }
+      var start = Math.max(0, dur - pre * step);
+      pmxAnim.measureVertices = true;
+      pmxAnim.prevRot = null;
+      pmxAnim.prevPos = null;
+      pmxAnim.metrics = [];
+      pmxAnim.maxJumpDeg = 0;
+      pmxAnim.maxVertexDisp = 0;
+      pmxAnim.loopClock = (typeof loopClock === 'number' && loopClock >= 0) ? loopClock : 2.0;
+      pmxAnim.mode = 'main';
+      pmxAnim.main.play({ loop: false });
+      pmxAnim.main.seek(start);
+      a._poseDirty = true;
+      a.update(0, {});
+      pmxRecordMetrics();
+      var guard = pre + post + 8;
+      for (var i = 0; i < guard; i++) {
+        pmxAnimFrame(step);
+        a.update(step * 1000, {});
+        pmxRecordMetrics();
+      }
+      // 再走两倍 post，确保淡入/淡出完整结束
+      for (var j = 0; j < post * 2; j++) {
+        pmxAnimFrame(step);
+        a.update(step * 1000, {});
+        pmxRecordMetrics();
+      }
+      var recs = pmxAnim.metrics.slice();
+      var seam = -1;
+      for (var k = 1; k < recs.length; k++) {
+        if (recs[k].mode !== 'main') { seam = k; break; }
+      }
+      var res = {
+        ok: true,
+        mode: pmxAnim.mode,
+        duration: Math.round(dur * 1000) / 1000,
+        fadeDur: pmxAnim.fadeDur,
+        frames: recs.length,
+        seamIndex: seam,
+        seamAngle: 0, preMaxAngle: 0, postMaxAngle: 0, fadeMaxAngle: 0,
+        seamVertexDisp: 0, preMaxVertexDisp: 0, postMaxVertexDisp: 0,
+        postMaxVertexDispMm: 0
+      };
+      if (seam > 0) {
+        var preFrom = Math.max(1, seam - pre);
+        for (var p = preFrom; p < seam; p++) {
+          if (recs[p].maxAngleDeg > res.preMaxAngle) { res.preMaxAngle = recs[p].maxAngleDeg; }
+          if (recs[p].maxVertexDisp > res.preMaxVertexDisp) { res.preMaxVertexDisp = recs[p].maxVertexDisp; }
+        }
+        // post 窗口按「结束前后各 20 帧」统计，同时把整段淡入也算一遍（自适应时长可能 >20 帧）
+        var postTo = Math.min(recs.length, seam + post);
+        for (var q = seam; q < postTo; q++) {
+          if (recs[q].maxAngleDeg > res.postMaxAngle) { res.postMaxAngle = recs[q].maxAngleDeg; }
+          if (recs[q].maxVertexDisp > res.postMaxVertexDisp) { res.postMaxVertexDisp = recs[q].maxVertexDisp; }
+        }
+        for (var r = seam; r < recs.length; r++) {
+          if (recs[r].maxAngleDeg > res.fadeMaxAngle) { res.fadeMaxAngle = recs[r].maxAngleDeg; }
+          if (recs[r].maxVertexDisp > res.postMaxVertexDisp) { res.postMaxVertexDisp = recs[r].maxVertexDisp; }
+        }
+        res.seamAngle = recs[seam].maxAngleDeg;
+        res.seamVertexDisp = recs[seam].maxVertexDisp;
+        res.postMaxVertexDispMm = Math.round(res.postMaxVertexDisp * 80 * 1000) / 1000;
+      }
+      res.metrics = recs;
+      return res;
+    },
+
+    /** 最近一次加载的自检快照（真机排障：模型/贴图/相机/耗时） */
+    coverProbe: function () {
+      return coverProbe;
+    },
+
+    /**
+     * 加载一张卡的 Live2D。
+     * @param {{model3Path:string, viewHint?:string, params?:Object, background?:string}} cfg
+     *   model3Path 是 ArkTS 用 Live2DLoader 生成的 data URL（所有引用已内联）。
+     */
+    loadLive2D: function (cfg) {
+      requestLoad(cfg || {});
+    },
+
+    /** 部分参数：{ mouthOpen?, eyeBlink?, lookX?, lookY?, mood?, emotion?, emotionWeight? }（只覆盖给出的键） */
+    setParams: function (p) {
+      if (!bus || !p) { return; }
+      if (typeof p.mouthOpen === 'number') { bus.set('mouthOpen', p.mouthOpen); }
+      if (typeof p.eyeBlink === 'number') { bus.set('eyeBlink', p.eyeBlink); }
+      if (typeof p.lookX === 'number') { bus.set('lookX', p.lookX); }
+      if (typeof p.lookY === 'number') { bus.set('lookY', p.lookY); }
+      if (typeof p.mood === 'string') { setMood(p.mood); }
+      if (typeof p.emotion === 'string') { setEmotion(p.emotion, typeof p.emotionWeight === 'number' ? p.emotionWeight : 1); }
+    },
+
+    /**
+     * 语义情绪（Live2D setEmotion；ArkTS 经 EngineBridge 调这里或 window.vits.setEmotion）。
+     * name: happy/angry/sad/surprised/blush/tear/blink/smile/neutral（别名 shy→blush 等也认）
+     * weight: 0..1（省略 = 1）；holdMs: 保持毫秒（省略 = 3000；0 = 不自动衰减，由调用方 clearEmotion）。
+     * @returns {boolean} Live2D 后端是否接受了这次情绪（neutral / 清空恒 true；PMX 或无对应参数 → false）
+     */
+    setEmotion: function (name, weight, holdMs) {
+      return setEmotion(name, weight, holdMs);
+    },
+
+    /** 立即清除语义情绪（淡回 neutral） */
+    clearEmotion: function () {
+      return setEmotion('neutral');
+    },
+
+    /** 当前情绪状态快照（宿主状态 + 适配器计划/权重；排障/自动化用） */
+    getEmotion: function () {
+      return getEmotionHostInfo();
+    },
+
+    /** 整段口型包络（0..1，每格 stepMs 毫秒） */
+    startLipSync: function (env, stepMs) {
+      var arr = typeof env === 'string' ? safeParse(env) : env;
+      if (!arr || !arr.length) { return; }
+      lipEnv = arr;
+      lipStepMs = (typeof stepMs === 'number' && stepMs > 0) ? stepMs : 20;
+      lipStart = performance.now();
+      if (bus) { bus.set('speaking', true); }
+    },
+
+    stopLipSync: function () {
+      lipEnv = null;
+      lipStart = 0;
+      if (bus) { bus.set('mouthOpen', 0); bus.set('speaking', false); }
+    },
+
+    /**
+     * 尺寸变化。宿主页自己也监听 window.resize / ResizeObserver（ArkWeb 偶发不触发），
+     * 这里给 ArkTS 主动纠正的机会。
+     */
+    resize: function (w, h, dpr) {
+      var vp = viewport();
+      var width = (typeof w === 'number' && w > 0) ? w : vp.w;
+      var height = (typeof h === 'number' && h > 0) ? h : vp.h;
+      var d = (typeof dpr === 'number' && dpr > 0) ? Math.min(dpr, DPR_MAX) : vp.dpr;
+      applySize(width, height, d);
+    },
+
+    /** 渲染统计（排障用；返回普通对象，**不含** texturePaths 那种 data URL，避免几 MB 的字符串） */
+    stats: function () {
+      var st = {
+        ready: ZiYanHost.ready,
+        booted: booted,
+        hasAdapter: !!adapter,
+        backend: backendKind,
+        renderer: renderer ? (renderer.getInfo ? renderer.getInfo() : 'webgl') : null,
+        frames: frameStats.frames,
+        fps: Math.round(frameStats.fps * 10) / 10,
+        avgMs: Math.round(frameStats.avgMs * 100) / 100,
+        mode: frameStats.mode,
+        error: ZiYanHost.error,
+        frameError: window.__ZIYAN_FRAME_ERROR__ || null,
+        version: ZiYanHost.version,
+        corePath: ZiYanHost.corePath,
+        coreSourceType: ZiYanHost.coreSourceType,
+        coreLabel: ZiYanHost.coreLabel,
+        notice: ZiYanHost.notice
+      };
+      if (adapter && typeof adapter.getStats === 'function') {
+        try {
+          var a = adapter.getStats();
+          // texturePaths 在 data URL 模式下每项是几 MB 的 base64，直接返回会把 devtools/桥接拖死
+          st.adapter = {
+            loaded: a.loaded,
+            enabled: a.enabled,
+            canvasMode: a.canvasMode,
+            coreVersion: a.coreVersion,
+            coreSourceType: a.coreSourceType,
+            drawableCount: a.drawableCount,
+            parameterCount: a.parameterCount,
+            drawn: a.drawn,
+            triangles: a.triangles,
+            skippedDirty: a.skippedDirty,
+            idleThrottled: a.idleThrottled,
+            culled: a.culled,
+            textures: a.textures,
+            mapping: a.mapping,
+            warnings: (a.warnings || []).slice(0, 6),
+            perf: a.perf,
+            allocStats: a.allocStats
+          };
+        } catch (e) {
+          st.adapter = null;
+        }
+      }
+      if (backendKind === 'pmx' && pmxAdapter) {
+        try {
+          var pi = pmxAdapter.getInfo();
+          st.pmx = {
+            modelName: pi.modelName,
+            vertices: pi.vertices,
+            triangles: pi.triangles,
+            materials: pi.materials,
+            textures: pi.textures,
+            projection: pi.projection,
+            batches: pi.batches,
+            camera: pi.camera,
+            view: pi.view || null,
+            bounds: pi.bounds,
+            boundsLength: pi.bounds ? pi.bounds.radius : 0,
+            texturesReport: pi.texturesReport
+              ? { used: pi.texturesReport.used, loaded: pi.texturesReport.loaded, missing: pi.texturesReport.missing }
+              : null,
+            warnings: (pi.warnings || []).slice(0, 5)
+          };
+          st.pmxAnim = { mode: pmxAnim.mode, label: pmxAnim.label, maxJumpDeg: pmxAnim.maxJumpDeg };
+        } catch (e) {
+          st.pmx = null;
+        }
+      }
+      return st;
+    },
+
+    /**
+     * 遮罩/渲染的一行统计（真机排障主入口）：
+     * `maskReport().line` → `mode=webgl dpr=2.75 mask=offscreen fps=60 draw=68 runs=34 pass=19 reuse=15 pms=0.2`
+     * 为什么单独开一个：`stats()` 返回的是给 UI/debugger 用的结构化对象，而真机上最容易回读的
+     * 是**一行文本**（日志、屏幕角落、`EngineBridge.diag` 都吃字符串）。
+     */
+    maskReport: function () {
+      return maskReport();
+    }
+  };
+  window.ZiYanHost = ZiYanHost;
+
+  /**
+   * 排障探针（只读 getter，和引擎 test/live2d.html 的 window.__live2d 同款用途）：
+   * 真机上可以 `hdc shell` 拉不到 DOM，但 PC devtools / 自动化里能直接问：
+   *   __ZIYAN_PROBE__.adapter().getParameterValue('ParamMouthOpenY')
+   *   __ZIYAN_PROBE__.adapter().getStats()
+   */
+  window.__ZIYAN_PROBE__ = {
+    adapter: function () { return adapter; },
+    bus: function () { return bus; },
+    renderer: function () { return renderer; },
+    /** 当前后端与 PMX 状态（排障用） */
+    backend: function () { return backendKind; },
+    pmx: function () { return pmxAdapter; },
+    pmxAnim: function () { return pmxAnim; },
+    /** 手势变换（只读；排障/真机拖动验证用） */
+    view: function () { return view; },
+    /** 骨骼触碰日志（真机点击/自动化验证用：zone/ok/source/时间戳） */
+    pokeLog: function () { return (window.__ZIYAN_POKE_LOG__ || []).slice(); },
+    /** 语义情绪（2026-12-15）：当前情绪 / 权重 / 适配器计划 */
+    emotion: function () { return getEmotionHostInfo(); }
+  };
+
+  // ---- 旧页 API 的最小兼容垫片（只覆盖 Index.ets 真会调的） ----
+
+  window.vits = {
+    say: function (text) { showBubble(text, ''); },
+    sayBi: function (zh, ja) { showBubble(ja && !zh ? ja : (zh || ja), zh ? ja : ''); },
+    sayAccum: function (ja) { showBubble(ja, '', true); },
+    setMood: function (name) { setMood(name); },
+    /** 语义情绪：与 vits.setMood 并列；3s 自动回 neutral（见 setEmotion） */
+    setEmotion: function (name, weight, holdMs) { return setEmotion(name, weight, holdMs); },
+    clearEmotion: function () { return setEmotion('neutral'); },
+    getEmotion: function () { return getEmotionHostInfo(); },
+    setMouth: function (v) {
+      if (!bus) { return; }
+      bus.set('mouthOpen', typeof v === 'number' ? v : 0);
+    },
+    startLipSync: function (env, stepMs) { ZiYanHost.startLipSync(env, stepMs); },
+    stopLipSync: function () { ZiYanHost.stopLipSync(); },
+    reloadModel: function (url, hint) {
+      // 旧路径是 (dataUrl, viewHint)；这里等价于 loadLive2D
+      requestLoad({ model3Path: url, viewHint: hint });
+    },
+    // 自研引擎已支持 motion3 / physics3 / pose3（见 docs/MOTION_PHYSICS_POSE.md）。
+    // 这两个入口保持与旧 app.js 同签名，内部转发到适配器；适配器不支持时静默降级。
+    motion: function (group, index) {
+      return callHostPlayMotion(group, index);
+    },
+    playMotion: function (group, index) {
+      return callHostPlayMotion(group, index);
+    },
+    setScale: function (n) {
+      // 与旧 app.js 的 window.vits.setScale 同义：只改手势缩放层（3D 卡进相机，见 applyPmxView）
+      var lim = viewScaleLimits();
+      view.scale = clampNumber(n, lim.lo, lim.hi, 1);
+      applyFraming();
+    },
+    reset: function () {
+      // 与旧 app.js 的 reset 同义：缩放/平移一起归零
+      view.scale = 1;
+      view.offX = 0;
+      view.offY = 0;
+      applyFraming();
+      ZiYanHost.stopLipSync();
+      if (bus) { bus.set('lookX', 0); bus.set('lookY', 0); }
+    }
+  };
+
+  // ---- 小工具 ----
+
+  function safeParse(s) {
+    try { return JSON.parse(s); } catch (e) { return null; }
+  }
+
+  /**
+   * 把「播放动作」转发给适配器（motion3/physics3/pose3 已实现）。
+   * 适配器签名 playMotion(group, index?, opts?)，group 为空由适配器自己挑（Idle 优先）。
+   */
+  function callHostPlayMotion(group, index) {
+    try {
+      if (!adapter || typeof adapter.playMotion !== 'function') { return false; }
+      var g = (typeof group === 'string' && group.length > 0) ? group : null;
+      var i = (typeof index === 'number' && index >= 0) ? index : undefined;
+      adapter.playMotion(g, i);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /** 把 loadLive2D(cfg.params) 里的**参数值**写进总线（不是在适配器里当映射表）。 */
+  function applyInitialParams(cfg) {
+    try {
+      var p = cfg && cfg.params;
+      if (!p || typeof p !== 'object' || !bus) { return; }
+      if (typeof p.mouthOpen === 'number') { bus.set('mouthOpen', p.mouthOpen); }
+      if (typeof p.eyeBlink === 'number') { bus.set('eyeBlink', p.eyeBlink); }
+      if (typeof p.lookX === 'number') { bus.set('lookX', p.lookX); }
+      if (typeof p.lookY === 'number') { bus.set('lookY', p.lookY); }
+      if (typeof p.mood === 'string') { setMood(p.mood); }
+      if (typeof p.emotion === 'string') { setEmotion(p.emotion, typeof p.emotionWeight === 'number' ? p.emotionWeight : 1); }
+    } catch (e) { /* 初始参数失败不影响显示 */ }
+  }
+
+  /**
+   * 遮罩开关。
+   *
+   * 默认**开**（与原版 App 一致）：官方渲染器对眼窝/嘴内/腮红这类 drawable 一定做遮罩，
+   * 关掉的表现是五官互相溢出（瞳孔被眼白盖、嘴内色块糊到鼻下、发丝横穿脸颊）。
+   * 引擎侧有两套实现，由适配器选项挑：`maskMode = 'offscreen'`（默认，对照官方 Cubism 4/5
+   * 的离屏贴图逐通道遮罩）/ 'stencil'（旧的 1 bit 模板）/ 'none'。
+   * URL 参数保留排障入口：
+   *   ?masks=0 → 不裁切；?maskMode=stencil → 回退旧实现做对照。
+   */
+  function applyMaskPolicy() {
+    try {
+      if (!adapter || !adapter.options) { return; }
+      var wantMasks = true;
+      /**
+       * 默认遮罩实现 = **offscreen**（离屏图集 + 遮罩源贴图 alpha 覆盖度，对齐官方 Cubism）。
+       *
+       * 2026-12-17 真机眼睑截断 RCA（docs/EYE_ISSUE_RCA_2026-12-17.md）：
+       *   - 旧默认 stencil 是 1 bit **几何剪影**裁切：某模型的 `eyeball02`（虹膜）被 `eyeback`
+       *     （眼白）遮罩时，沿 eyeback 的网格三角边直接硬切——真机截图上就是「虹膜上缘被一条
+       *     直线切掉 / 上眼睑边缘有截断感」；
+       *   - 官方（pixi-live2d-display / Cubism 离屏遮罩）用的是遮罩源**贴图 alpha** 覆盖度，
+       *     眼睑边缘是柔和的半透明过渡；
+       *   - 同参数同取景逐像素对照（2584×1828，baseline：eyeBlink=1 / mouthOpen=0）：
+       *     offscreen vs 官方 差 >24 的像素 **12 px（max 36）**；stencil vs 官方 **701 px（max 197）**，
+       *     全部落在眼/嘴遮罩区（bbox 1065,791–1584,1089）；stencil vs offscreen 726 px。
+       *   - 图集 5 组 / 1 次 pass / maskNoTexture=0 / overflow=0 / mixed=0（全部正向遮罩）。
+       * 上下文不支持 FBO 时渲染器自动降级 stencil（resolveMaskMode），不用宿主兜底。
+       * 排障仍可 `?maskMode=stencil` / `?maskMode=none` / `?masks=0` 回退或关遮罩。
+       */
+      var mode = 'offscreen';
+      try {
+        var qs = new URLSearchParams(location.search);
+        if (qs.get('masks') === '0') { wantMasks = false; }
+        var qm = qs.get('maskMode');
+        if (qm === 'stencil' || qm === 'none' || qm === 'offscreen') { mode = qm; }
+      } catch (e) { /* 没有 URLSearchParams / 非 http 协议：走默认开 */ }
+      adapter.options.ignoreMasks = !wantMasks;
+      // 贴图缩小过滤：2048² 图集缩到 ~300px 头，无 mipmap 会走样（睫毛虚线感）
+      adapter.options.mipmap = true;
+      adapter.options.maskMode = mode;
+      try {
+        window.__maskPolicy = { ignoreMasks: adapter.options.ignoreMasks, maskMode: mode };
+      } catch (e) { /* 忽略 */ }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function startIdleIfPossible() {
+    try {
+      if (adapter && typeof adapter.playIdle === 'function') { adapter.playIdle(); }
+    } catch (e) { /* 待机失败不影响显示 */ }
+  }
+
+  function clampNumber(v, lo, hi, def) {
+    var n = typeof v === 'number' ? v : NaN;
+    if (!isFinite(n)) { return def; }
+    return n < lo ? lo : (n > hi ? hi : n);
+  }
+
+  function viewport() {
+    var w = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+    var h = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+    var dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
+    return { w: w, h: h, dpr: dpr > 0 ? dpr : 1 };
+  }
+
+  /**
+   * 当前后端的缩放钳位：2D 用旧版 0.4~4.0（真机验证过的手感），3D 用 0.55~3.2。
+   * 手势/滚轮/vits.setScale 三处共用，避免三套数字各自漂移。
+   */
+  function viewScaleLimits() {
+    return backendKind === 'pmx'
+      ? { lo: PMX_MIN_SCALE, hi: PMX_MAX_SCALE }
+      : { lo: MIN_SCALE, hi: MAX_SCALE };
+  }
+
+  /** 平移钳位：只有 3D 相机需要（见 PMX_PAN_LIMIT 注释） */
+  function clampPan(x, y) {
+    if (backendKind !== 'pmx') { return { x: x, y: y }; }
+    var vp = viewport();
+    return {
+      x: clampNumber(x, -vp.w * PMX_PAN_LIMIT, vp.w * PMX_PAN_LIMIT, 0),
+      y: clampNumber(y, -vp.h * PMX_PAN_LIMIT, vp.h * PMX_PAN_LIMIT, 0)
+    };
+  }
+
+  /**
+   * **PMX 的「用户手势」应用**：把 view（scale / offX / offY，屏幕像素）写进**相机**。
+   *
+   * 与 2D 的 applyViewHint 分支互斥（同一个 applyFraming 入口按 backendKind 分流）：
+   *   - 2D：options.zoom / options.offsetX / offsetY（引擎在 GPU 侧缩放 + 视图平移）；
+   *   - 3D：PmxAdapter 自己算投影（project3DToNdc 读 camera.cx/cy/orthoScale），所以
+   *     必须改相机参数；**绝不移动 canvas 元素**（移动它会让画布外内容画不出来，
+   *     真机上的表现就是「拖动后上方截断」，2D 分支的注释里也踩过这个坑）。
+   */
+  function applyPmxView() {
+    var a = pmxAdapter;
+    if (!a) { return; }
+    var sc = clampNumber(view.scale, PMX_MIN_SCALE, PMX_MAX_SCALE, 1);
+    var pan = clampPan(view.offX, view.offY);
+    if (typeof a.setViewTransform === 'function') {
+      a.setViewTransform({ scale: sc, panX: pan.x, panY: pan.y });
+    }
+    var vp = viewport();
+    frameStats.hint = currentHint;
+    frameStats.scale = Math.round(sc * 100) / 100;
+    frameStats.panX = Math.round(pan.x * 10) / 10;
+    frameStats.panY = Math.round(pan.y * 10) / 10;
+    frameStats.zoomBase = sc;
+    frameStats.viewW = vp.w;
+    frameStats.viewH = vp.h;
+    if (canvas.style.transform && canvas.style.transform !== 'none') { canvas.style.transform = 'none'; }
+  }
+
+  function applySize(w, h, dpr) {
+    if (backendKind === 'pmx' && pmxAdapter) {
+      pmxResize(pmxAdapter, w, h, dpr);
+      return;
+    }
+    if (adapter) {
+      // adapter.resize() 会自己把尺寸转给 WebGL 渲染器（见 PERF_KIRIN §8.1）
+      try { adapter.resize(w, h, dpr); } catch (e) { /* 单帧失败不致命 */ }
+    } else if (renderer) {
+      try { renderer.resize(w, h, dpr); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  /**
+   * PMX 后端的尺寸更新。
+   *
+   * ⚠️ 不能直接调 `adapter.resize()`：它会写 `canvas.width/height`（PmxAdapter.resize 的实现），
+   * 而 canvas 已经被 WebGL 上下文占用 —— 重新赋值 width 会**重建绘图缓冲**（画面闪一下）；
+   * 而 WebGL 渲染器自己的尺寸由 AdapterBridge.begin() 每帧按 info.width/height 自动对齐。
+   * 所以这里只更新适配器的宽高/dpr 并重算相机取景（3D 的「看全模型」靠 _computeFit）。
+   */
+  function pmxResize(a, w, h, dpr) {
+    try {
+      a.width = w;
+      a.height = h;
+      a.dpr = dpr;
+      if (typeof a._computeFit === 'function') { a._computeFit(); }
+    } catch (e) { /* 单帧失败不致命 */ }
+  }
+
+  function layout() {
+    var vp = viewport();
+    applySize(vp.w, vp.h, vp.dpr);
+    applyViewHint(currentHint);
+  }
+
+  /**
+   * 模型画布在「模型单位」里的尺寸（Cubism `model.canvasinfo` / PixelsPerUnit）。
+   *
+   * 这是取景的唯一依据：CanvasWidth/Height 是画布像素，PixelsPerUnit 是「每单位多少像素」，
+    * 两者相除才是 drawable 顶点坐标所在的单位（实测 5167/5167=1 × 9410/5167≈1.821）。
+   * 返回 null = 模型还没 load 完（这时保持引擎默认的等比适配，宁可不裁）。
+   */
+  function canvasSize() {
+    try {
+      var ci = adapter && adapter.model && adapter.model.canvasinfo;
+      if (!ci) { return null; }
+      var ppu = ci.PixelsPerUnit > 0 ? ci.PixelsPerUnit : 1;
+      var w = ci.CanvasWidth / ppu;
+      var h = ci.CanvasHeight / ppu;
+      if (!(w > 0) || !(h > 0)) { return null; }
+      return { w: w, h: h, aspect: h / w };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * 取景：**与旧 app.js 的 computeBase() 同一个公式、同一组档位**。
+   *
+   * 引擎侧的事实（`Live2DAdapter._computeView`，见 PERF_KIRIN §8）：
+   *   scale = min(vp.w / 模型画布宽, vp.h / 模型画布高) * options.zoom
+   *   画布中心永远对齐视口中心（canvasinfo 的 Origin 就是画布中心）。
+   * 所以「目标缩放 / 引擎基准缩放」直接写进 options.zoom 即可（GPU 侧缩放，清晰不糊），
+   * 竖直锚定（bust 的顶端/底端）只差一个平移量，用 CSS translateY 补。
+   *
+   * @param {string} hint 'full' | 'bust' | 'auto'（其它值按 auto 处理，与旧 normalizeHint 一致）
+   */
+  function applyViewHint(hint) {
+    currentHint = (typeof hint === 'string' && hint.length > 0) ? hint : 'auto';
+    if (!adapter) { return; }
+    // 3D：手势进相机（pan/zoom），与 2D 的 options.zoom/offset 是两套坐标系。
+    // typeof 守卫：`_tools/verify-framing-logic.mjs` 会把本函数单独抠到 node vm 里跑
+    // （那边没有 backendKind/pmxAdapter），不能因为引用未声明的模块级变量而抛错。
+    if (typeof backendKind !== 'undefined' && backendKind === 'pmx'
+      && typeof pmxAdapter !== 'undefined' && pmxAdapter) {
+      applyPmxView();
+      return;
+    }
+    var vp = viewport();
+    var cs = canvasSize();
+    // 旧 app.js 的 normalizeHint：只认 full，其它（含 auto/未传）一律当 bust
+    var h = currentHint === VIEW_HINT_FULL ? VIEW_HINT_FULL : VIEW_HINT_BUST;
+
+    // 引擎基准（contain）缩放；模型未知时不动 zoom，保持引擎默认
+    var fit = cs ? Math.min(vp.w / cs.w, vp.h / cs.h) : 0;
+    var s = fit;              // 基准：模型单位 → CSS 像素
+    var zoomBase = 0;         // 引擎 contain 与「基准 k」的比值；0 表示无法计算
+    var k = fit;              // 最终缩放（基准 × 用户手势）
+
+    if (cs) {
+      if (h === VIEW_HINT_FULL) {
+        // full：整幅可见，纵向居中（旧 app.js 的 FULL_PAD 档）
+        s = Math.min((vp.h * FULL_PAD) / cs.h, (vp.w * FULL_PAD) / cs.w);
+      } else if (cs.aspect >= FULLBODY_ASPECT) {
+        // bust + 全身立绘：放大后只看画布上部
+        s = (vp.h * (1 - BUST_CROP_TOP)) / (BUST_CROP_H * cs.h);
+      } else {
+        // bust + 半身像：0.94 适配，底边贴屏幕底
+        s = Math.min((vp.h * 0.94) / cs.h, (vp.w * 0.94) / cs.w);
+      }
+    }
+
+    // 用户手势缩放（vits.setScale / 双指 / 滚轮）乘在这档之上
+    k = s * view.scale;
+
+    // 引擎侧公式：scale = fit * options.zoom  →  zoom = k / fit
+    // ★ 之前这里写成「超出 (0.2,3) 就重置为 1」，等于把用户放大弹回铺满；
+    //   现在只做「非法值兜底 + 宽区间钳制」，绝不重置正常缩放。
+    if (fit > 0 && isFinite(k) && k > 0) {
+      var zz = k / fit;
+      if (!isFinite(zz) || zz <= 0) { zz = 1; }
+      if (zz < 0.05) { zz = 0.05; }
+      if (zz > 12) { zz = 12; }
+      adapter.options.zoom = zz;
+      zoomBase = zz;
+    } else {
+      adapter.options.zoom = 1;
+      zoomBase = 1;
+    }
+
+    // 竖直锚定必须用「缩放后的最终尺寸」算，否则放大后底部会被裁掉。
+    // 旧 app.js 等价于：anchor(0.5,1)、position=base、scale=base.scale*view.scale。
+    var centerY = vp.h / 2;
+    if (cs) {
+      if (h === VIEW_HINT_BUST && cs.aspect >= FULLBODY_ASPECT) {
+        centerY = vp.h * BUST_CROP_TOP + (cs.h * k) / 2;
+      } else if (h === VIEW_HINT_BUST) {
+        centerY = vp.h - (cs.h * k) / 2;
+      }
+    }
+
+    // 平移交给**引擎视图**（画布内移动模型），不要 CSS transform 移动 canvas：
+    // 移动 canvas 会让画布外的内容画不出来 → 真机「拖动后上方截断」。
+    adapter.options.offsetX = view.offX;
+    adapter.options.offsetY = (centerY - vp.h / 2) + view.offY;
+    if (canvas.style.transform && canvas.style.transform !== 'none') { canvas.style.transform = 'none'; }
+    frameStats.zoomBase = zoomBase;
+    frameStats.panX = Math.round(adapter.options.offsetX * 10) / 10;
+    frameStats.panY = Math.round(adapter.options.offsetY * 10) / 10;
+    frameStats.hint = h;
+    frameStats.scale = Math.round(k * 100) / 100;
+  }
+
+  /**
+   * 只重算「基准取景 + 手势变换」（拖拽 / 捏合 / 滚轮每帧调）。
+   * ★ 绝不重建适配器、不重载模型 —— 那两件事只在切卡时做。
+   */
+  function applyFraming() {
+    applyViewHint(currentHint);
+  }
+
+
+  // ---- 启动：bundle → 渲染器 → 适配器 ----
+
+  /**
+   * 切渲染后端（Live2D ⇄ PMX）。
+   *
+   * 两个后端**共享**同一个 canvas 与 WebGL 渲染器，所以切后端 = dispose 旧适配器 +
+   * 在同一个 canvas 上 new/init 新适配器；渲染循环（tick）不变。
+   *
+   * @param {'live2d'|'pmx'} kind
+   * @returns {Promise<object>} 新适配器
+   */
+  function switchBackend(kind) {
+    if (backendKind === kind && adapter) { return Promise.resolve(adapter); }
+    var old = adapter;
+    var oldKind = backendKind;
+    adapter = null;
+    pmxAdapter = null;
+    backendKind = kind;
+    if (oldKind === 'pmx') { pmxAnimDetach(); }
+    var disposing;
+    try {
+      disposing = (old && typeof old.dispose === 'function') ? Promise.resolve(old.dispose()) : Promise.resolve();
+    } catch (e) {
+      disposing = Promise.resolve();
+    }
+    return disposing.catch(function () { /* 旧后端销毁失败不阻塞新后端 */ }).then(function () {
+      var vp = viewport();
+      if (kind === 'pmx') {
+        if (typeof Z.PmxAdapter !== 'function') {
+          throw new Error('ZiYanEngine.PmxAdapter 缺失（engine.bundle.js 没打进 adapters/pmx.js？）');
+        }
+        var A = new Z.PmxAdapter({ background: BACKGROUND, fitFraction: 0.88, projection: 'orthographic' });
+        return A.init({ canvas: canvas, width: vp.w, height: vp.h, dpr: vp.dpr, allowNo2d: true })
+          .then(function () {
+            adapter = A;
+            pmxAdapter = A;
+            ZiYanHost.backend = 'pmx';
+            frameStats.backend = 'pmx';
+            return A;
+          });
+      }
+      var Live2DCtor = Z.Live2DAdapter;
+      if (typeof Live2DCtor !== 'function') {
+        throw new Error('ZiYanEngine.Live2DAdapter 缺失（bundle 不完整？）');
+      }
+      // 隐蔽参数：引擎的 Live2D 后端默认关闭，必须显式开 + 给 Core 来源
+      // 来源由 ArkTS 经 setCoreSource 选择（rawfile 路径 或 mods 文本）；这里每次克隆一份交给引擎
+      var coreCfg = coreSource.type === 'text'
+        ? { type: 'text', text: coreSource.text }
+        : { type: 'path', path: coreSource.path };
+      window.__ZIYAN_LIVE2D__ = { enabled: true, coreSource: coreCfg };
+      var a2 = new Live2DCtor({ live2d: { enabled: true, coreSource: coreCfg } });
+      adapter = a2;
+      applyMaskPolicy();   // 默认开遮罩 = offscreen（图集 + 贴图 alpha 覆盖度，对齐官方；见函数注释）
+      var initCfg = { canvas: canvas, width: vp.w, height: vp.h, dpr: vp.dpr };
+      if (renderer) {
+        // 单 canvas：WebGL 已占用上下文，适配器只做 Core 求值 + submitMesh
+        initCfg.allowNo2d = true;
+      }
+      ZiYanHost.backend = 'live2d';
+      frameStats.backend = 'live2d';
+      return a2.init(initCfg).then(function () {
+        // ⚠️ 动画（动作淡入淡出 / 待机层 / 物理）活跃时**绝不能**走「姿势没变就跳过整帧」
+        //    的省电优化：那会让淡出在中间帧停住（视觉上是新的跳变）。这里固定关掉；
+        //    引擎侧 update() 也会在 motion/idle/physics 活跃时强制 _dirty=true 兜底。
+        a2.configurePerf({ dprMax: DPR_MAX, idleFps: 0, skipUnchanged: false, cull: true, profile: true });
+        a2.options.zoom = 1;      // 基准由 applyViewHint() 按 canvasinfo 重算
+        return a2;
+      });
+    });
+  }
+
+  function doMount(cfg) {
+    if (!Z) {
+      return Promise.reject(new Error('engine.bundle.js 未加载（window.ZiYanEngine 不存在）'));
+    }
+    if (adapter) {
+      return Promise.resolve();   // 已挂载，幂等
+    }
+    ZiYanHost.version = Z.VERSION || null;
+    DPR_MAX = clampNumber(cfg.dprMax, 0.5, 4, DPR_MAX);
+    if (typeof cfg.background === 'string' && cfg.background.length > 0) {
+      BACKGROUND = cfg.background;
+    }
+
+    var Live2DCtor = Z.Live2DAdapter;
+    if (typeof Live2DCtor !== 'function') {
+      return Promise.reject(new Error('ZiYanEngine.Live2DAdapter 缺失（bundle 不完整？）'));
+    }
+    bus = new Z.ParameterBus();
+
+    var vp = viewport();
+    // 1) WebGL 渲染器（失败返回 null，不抛错）
+    try {
+      // 深度缓冲：3D 后端（pmx / gltf）需要真深度判定，否则退回「按材质平均深度排序」的
+  // 画家算法 —— 头发盖脸、枪穿衣服就是这么来的（见 docs/PMX_RUNTIME.md §5.2）。
+  // 2D 后端（Live2D/spine/image/inochi）走 depth=false 的画家顺序，层级不能动。
+  // 这里一开始就开 depth（上下文属性不可改），由每个 mesh 的 depth 标志决定是否启用 DEPTH_TEST。
+  renderer = Z.createRenderer({ canvas: canvas, prefer: 'webgl2', depth: true });
+    } catch (e) {
+      renderer = null;
+    }
+    if (renderer) {
+      renderer.resize(vp.w, vp.h, vp.dpr);
+      frameStats.mode = 'webgl';
+    } else {
+      frameStats.mode = 'canvas2d';
+    }
+
+    backendKind = 'live2d';
+    return switchBackend('live2d').then(function () {
+      booted = true;
+      ZiYanHost.ready = true;
+      loadingEl.classList.add('hidden');
+      startLoop();
+      // onReady 的语义与旧页面一致：网页侧可以接活了（不过此时还没有模型）
+      callHost('onReady');
+    }).catch(function (err) {
+      booted = false;
+      fatal('adapter-init', err);
+      throw err;
+    });
+  }
+
+  // ---- 每帧 ----
+
+  function startLoop() {
+    var loop = function (now) {
+      if (!booted) { return; }
+      var dt = lastNow ? (now - lastNow) : 16;
+      lastNow = now;
+      if (!(dt >= 0)) { dt = 0; }
+      if (dt > 100) { dt = 100; }      // 后台切回：钳制，避免动作瞬移
+      var t0 = performance.now();
+      // ★ tick 必须包 try/catch 并且**永远**重新排下一帧：
+      //   一个 drawable 的异常不该让整个渲染循环静默停死（表现是「角色卡住、口型不动」，
+      //   而且没有任何提示 —— 这种最难查）。连续失败太多次才升级成致命错误并回退旧页面。
+      try {
+        tick(dt, now);
+        frameErrors = 0;
+      } catch (e) {
+        frameErrors++;
+        if (frameErrors === 1) {
+          window.__ZIYAN_FRAME_ERROR__ = shorten(e && e.message ? e.message : e);
+        }
+        if (frameErrors > 60) {
+          fatal('frame-loop', e);
+          return;
+        }
+      }
+      var cost = performance.now() - t0;
+      statAcc += cost;
+      statN++;
+      if (statN >= 30) {
+        frameStats.avgMs = statAcc / statN;
+        statAcc = 0;
+        statN = 0;
+      }
+      // 真实帧率按 rAF 时间差算，不拿「1000/渲染耗时」冒充（见 PERF_KIRIN §12）
+      frameStats.fps = fpsFromWindow(now);
+      frameStats.frames++;
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  }
+
+  // 真实帧率：按 rAF 时间差统计（不拿 1000/渲染耗时冒充帧率）
+  var fpsWin = { t0: 0, n: 0, fps: 0 };
+  function fpsFromWindow(now) {
+    if (fpsWin.t0 === 0) { fpsWin.t0 = now; fpsWin.n = 0; return fpsWin.fps; }
+    fpsWin.n++;
+    var dtms = now - fpsWin.t0;
+    if (dtms >= 500) {
+      fpsWin.fps = fpsWin.n * 1000 / dtms;
+      fpsWin.t0 = now;
+      fpsWin.n = 0;
+    }
+    return fpsWin.fps;
+  }
+
+  /* ─────────────── PMX 相邻帧姿势差测量（验收用；冷路径，不进热路径判断） ───────────────
+   *
+   * 用户验收：动作结束前后各 20 帧，记录相邻帧姿势差（骨骼四元数夹角 / 顶点位移最大值），
+   * 断言最大跳变 < 5°（或 < 2mm 当量）。这里每帧记一条，`pmxAnimState()` 可以整体回读。
+   */
+  function pmxQuatAngleDeg(ax, ay, az, aw, bx, by, bz, bw) {
+    var dot = ax * bx + ay * by + az * bz + aw * bw;
+    if (dot < 0) { dot = -dot; }
+    if (dot > 1) { dot = 1; }
+    return 2 * Math.acos(dot) * 180 / Math.PI;
+  }
+
+  function pmxRecordMetrics() {
+    var a = pmxAdapter;
+    if (!a || !a.skeleton) { return; }
+    var rot = a.skeleton.localRot;
+    var prev = pmxAnim.prevRot;
+    var maxDeg = 0;
+    var i;
+    if (prev && prev.length === rot.length) {
+      for (i = 0; i < rot.length; i += 4) {
+        var d = pmxQuatAngleDeg(prev[i], prev[i + 1], prev[i + 2], prev[i + 3],
+          rot[i], rot[i + 1], rot[i + 2], rot[i + 3]);
+        if (d > maxDeg) { maxDeg = d; }
+      }
+    }
+    if (!prev || prev.length !== rot.length) { pmxAnim.prevRot = new Float32Array(rot.length); }
+    pmxAnim.prevRot.set(rot);
+    // 顶点位移（MMD 单位；×80 ≈ mm）：只在显式开启测量时算，避免每帧复制 5 万顶点
+    var vdisp = 0;
+    if (pmxAnim.measureVertices && a._skinBuffer && a._skinBuffer.positions) {
+      var pos = a._skinBuffer.positions;
+      var pp = pmxAnim.prevPos;
+      if (pp && pp.length === pos.length) {
+        for (i = 0; i < pos.length; i += 3) {
+          var dx = pos[i] - pp[i];
+          var dy = pos[i + 1] - pp[i + 1];
+          var dz = pos[i + 2] - pp[i + 2];
+          var dd = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (dd > vdisp) { vdisp = dd; }
+        }
+      }
+      if (!pp || pp.length !== pos.length) { pmxAnim.prevPos = new Float32Array(pos.length); }
+      pmxAnim.prevPos.set(pos);
+    }
+    var t = 0;
+    if (pmxAnim.mode === 'main' && pmxAnim.main) { t = pmxAnim.main.time; }
+    else if (pmxAnim.loop) { t = pmxAnim.loop.time; }
+    var rec = {
+      frame: pmxAnim.totalFrames++,
+      mode: pmxAnim.mode,
+      t: Math.round(t * 1000) / 1000,
+      maxAngleDeg: Math.round(maxDeg * 1000) / 1000,
+      maxVertexDisp: Math.round(vdisp * 1e6) / 1e6
+    };
+    pmxAnim.metrics.push(rec);
+    if (pmxAnim.metrics.length > 600) { pmxAnim.metrics.shift(); }
+    if (rec.maxAngleDeg > pmxAnim.maxJumpDeg) { pmxAnim.maxJumpDeg = rec.maxAngleDeg; }
+    if (rec.maxVertexDisp > pmxAnim.maxVertexDisp) { pmxAnim.maxVertexDisp = rec.maxVertexDisp; }
+  }
+
+  function tick(dt, now) {
+    if (!bus || !adapter || fatalHit) { return; }
+    diagTick();
+
+    // 1) 自动眨眼
+    updateBlink(dt);
+    // 2) 呼吸/时间
+    bus.set('time', now / 1000);
+    // 3) 口型包络自推进
+    updateMouth(now);
+    // 4) 情绪衰减 / 视线回正
+    if (moodUntil !== 0 && now > moodUntil) {
+      moodUntil = 0;
+      bus.set('mood', 'neutral');
+    }
+    if (emotion.until !== 0 && now > emotion.until) {
+      setEmotion('neutral');
+    }
+    if (lookUntil !== 0 && now > lookUntil) {
+      clearLookAt();
+    }
+
+    var params = bus.snapshot();
+    // 4.5) bus.mood → 语义情绪（Live2D 与 PMX 都走同一入口）：ArkTS/旧逻辑只调 setMood
+    //      （或 bus.set('mood', …)）也能带出更丰富的表情（眉毛/腮红/泪等）。holdMs=0：由既有
+    //      moodUntil(3s) → bus mood neutral 负责回收；显式的 vits.setEmotion 不受影响（bus.mood
+    //      没变时不会覆盖它）。PMX 侧由 PmxAdapter.setEmotion 映射到多 morph 组合。
+    var moodNow = (params && typeof params.mood === 'string') ? params.mood : 'neutral';
+    if (moodNow !== lastBusMood) {
+      lastBusMood = moodNow;
+      setEmotion(MOOD_TO_EMOTION[moodNow] || 'neutral', 1, 0);
+    }
+    // PMX：先推进 VMD（写姿势），再由 adapter.update 完成蒙皮。
+    // ⚠️ 动画活跃时绝不能走「姿势没变就跳过」的省电优化 —— 这里没有 skipUnchanged，
+    //   而且 pmxAnimFrame 每帧都会写 localRot（淡入/淡出时尤其如此），蒙皮一定重算。
+    if (backendKind === 'pmx') { pmxAnimFrame(dt / 1000); }
+    // 3D 待机与口型（内置程序化，无需素材）：
+    //   · 没有 VMD 动作在播 → 开 idle（呼吸/重心/头微动/眨眼），有动作则让位给 VMD
+    //   · 口型：参数总线的 mouthOpen → あ/口パク/mouth morph（找不到就跳过）
+    if (backendKind === 'pmx' && pmxAdapter) {
+      var motionBusy = pmxAnim.mode !== 'none' && pmxAnim.mode !== 'idle';
+      if (typeof pmxAdapter.setIdleEnabled === 'function') { pmxAdapter.setIdleEnabled(!motionBusy); }
+      if (typeof pmxAdapter.setMouthOpen === 'function') {
+        pmxAdapter.setMouthOpen(params && typeof params.mouthOpen === 'number' ? params.mouthOpen : 0);
+      }
+    }
+    adapter.update(dt, params);
+    if (backendKind === 'pmx') { pmxRecordMetrics(); }
+    if (renderer) {
+      adapter.submitMesh(renderer);       // WebGL：内部 beginFrame/submit/endFrame
+    } else {
+      adapter.render();                   // WebGL 不可用：Canvas2D 降级
+    }
+    if (backendKind === 'pmx') {
+      if ((frameStats.frames % 30) === 0) {
+        try {
+          var ps = adapter.stats;
+          frameStats.drawn = ps ? ps.materialsDrawn : 0;
+          frameStats.triangles = ps ? (ps.trianglesDrawn || ps.triangles) : 0;
+        } catch (e) { /* 统计失败不影响渲染 */ }
+      }
+    } else if (adapter.getStats && (frameStats.frames % 30) === 0) {
+      try {
+        var st = adapter.getStats();
+        frameStats.drawn = st.drawn || 0;
+        frameStats.triangles = st.triangles || 0;
+      } catch (e) { /* 统计失败不影响渲染 */ }
+    }
+  }
+
+  function updateBlink(dt) {
+    var b = blink;
+    if (b.phase < 0) {
+      b.next -= dt / 1000;
+      if (b.next <= 0) { b.phase = 0; }
+      bus.set('eyeBlink', 1);
+      return;
+    }
+    b.phase += dt;
+    var half = 60;                                  // 单程 60ms，一次眨眼 ~120ms
+    var v = b.phase < half ? 1 - b.phase / half : (b.phase - half) / half;
+    bus.set('eyeBlink', Math.max(0, Math.min(1, v)));
+    if (b.phase >= half * 2) {
+      b.phase = -1;
+      bus.set('eyeBlink', 1);
+      b.next = 2.5 + Math.random() * 3;
+    }
+  }
+
+  function updateMouth(now) {
+    // 没有包络时**不碰** mouthOpen：EngineBridge.setParams({mouthOpen}) 可能在外部驱动它，
+    // 每帧无条件归零会把外部写入直接吃掉（实测：直接写总线 0.9，读回来是 0）。
+    if (!lipEnv || lipEnv.length === 0) {
+      return;
+    }
+    var idx = Math.floor((now - lipStart) / lipStepMs);
+    if (idx < 0) { idx = 0; }
+    if (idx >= lipEnv.length) {
+      // 整段包络走完：由 ArkTS 的 stopLipSync 收尾；这里先归零，避免嘴停在最后一个幅度
+      lipEnv = null;
+      bus.set('mouthOpen', 0);
+      bus.set('speaking', false);
+      return;
+    }
+    var v = lipEnv[idx];
+    bus.set('mouthOpen', typeof v === 'number' ? v : 0);
+    bus.set('speaking', true);
+  }
+
+  // ---- 模型加载 ----
+
+  /**
+   * 切模型后释放渲染器里上一张模型占用的资源（顶点 slot / 网格与遮罩缓存 / GL 贴图）。
+   *
+   * 调用时机是「新模型 load 完成之后、首次渲染之前」：加载期间旧模型还能正常显示，
+   * 此时清空不会闪黑；下一帧新模型按自己的 mesh id / 贴图 key 从 slot 0 重新分配。
+   * 为什么必须做：Live2D 每次 load 用新的 gpuModelSequence、PMX 用新的 AdapterBridge 序号，
+   * 渲染器按 id/key 缓存的记录永远命中不了旧项。不释放 → 顶点流累加越过 maxVertices
+   * （默认 65,535）后 submitMesh 全部 dropped（切 3 张卡黑屏）；贴图也永不 deleteTexture。
+   */
+  function releaseRendererModel(why) {
+    if (!renderer || typeof renderer.releaseModelResources !== 'function') { return; }
+    try {
+      var before = rendererBrief();
+      renderer.releaseModelResources();
+      hostDiagAs('render', 'release', 'why=' + why + ' before{' + before + '} after{' + rendererBrief() + '}');
+    } catch (e) {
+      hostDiagAs('render', 'release-fail', 'why=' + why + ' ' + shorten(e && e.message ? e.message : e));
+    }
+  }
+
+  function requestLoad(cfg) {
+    if (!cfg || typeof cfg.model3Path !== 'string' || cfg.model3Path.length === 0) {
+      fatal('load-live2d', new Error('缺少 model3Path'));
+      return;
+    }
+    // Core 来源：优先本次请求带的 coreSource / corePath（兼容老调用/测试页），
+    // 否则沿用 ArkTS 之前 setCoreSource 设置的那份（默认 rawfile 路径）。
+    if (cfg.coreSource && typeof cfg.coreSource === 'object') {
+      if (!setHostCoreSource(cfg.coreSource)) {
+        live2dUnavailable('bad-core-source', new Error('coreSource 不合法（需要 path 或 text）'));
+        return;
+      }
+    } else if (typeof cfg.corePath === 'string' && cfg.corePath.length > 0) {
+      setHostCoreSource({ type: 'path', path: cfg.corePath });
+    }
+    hideLive2DNotice();
+    pendingLoad = cfg;
+    pendingPmx = null;      // 最新请求优先：同一时刻只允许一个模型加载
+    drainAny();
+  }
+
+  /**
+   * 唯一的「开始加载」调度口：Live2D 与 PMX 共用 loading 闸门。
+   * 谁最后请求谁先加载（pendingLoad / pendingPmx 互斥，requestXxx 里清另一个）。
+   */
+  function drainAny() {
+    if (loading || !booted) { return; }
+    if (pendingPmx) { drainLoadPmx(); return; }
+    if (pendingLoad) { drainLoad(); }
+  }
+
+  function drainLoad() {
+    if (!pendingLoad || !booted) { return; }
+    var cfg = pendingLoad;
+    pendingLoad = null;
+    loading = true;
+    var gen = ++loadGen;
+    currentHint = typeof cfg.viewHint === 'string' ? cfg.viewHint : 'auto';
+    // 切卡时把手势变换归一（旧 app.js reloadModel 同样这么做：每个模型都从原始取景开始，
+    // 否则「全身立绘上调大过 → 切到半身像」会脑袋爆表）
+    view.scale = 1;
+    view.offX = 0;
+    view.offY = 0;
+    applyViewHint(currentHint);
+    loadingEl.classList.remove('hidden');
+    loadingEl.textContent = '加载角色外观…（' + Math.round(cfg.model3Path.length / 1048576) + ' MB）';
+    ZiYanHost.stopLipSync();
+    // 切卡/重载：宿主情绪状态归零（新模型的情绪在 load 时重置；随后 applyInitialParams 可再设）
+    emotion.name = 'neutral';
+    emotion.weight = 1;
+    emotion.until = 0;
+    lastBusMood = '';
+
+    // 与 switchBackend 用同一份 Core 来源（bundle 层优先级最高：
+    // 适配器已创建时再次 load 也会按这里的 coreSource 走，切换 Core 无需重建适配器）
+    var bundleCore = coreSource.type === 'text'
+      ? { type: 'text', text: coreSource.text }
+      : { type: 'path', path: coreSource.path };
+    var bundle = {
+      model3Path: cfg.model3Path,
+      // 模型引用在旧路径里已被内联成 data URL（isAbsoluteLike 认不出来），
+      // 所以 baseDir 给文档基准地址，避免用 data: URL 当目录去解析
+      baseDir: document.baseURI,
+      background: BACKGROUND,
+      live2d: { enabled: true, coreSource: bundleCore }
+    };
+    // ⚠ adapter.load(bundle).params 是**参数映射表**（from→to），不是参数值！
+    //   以前这里把 cfg.params（{mouthOpen:0}）直接塞进去，适配器会当成非法映射表而整卡加载失败。
+    //   参数值改为加载成功后走 bus（见下方 applyInitialParams）。
+    if (cfg.paramMap && typeof cfg.paramMap === 'object') { bundle.params = cfg.paramMap; }
+
+    // 同一时刻只有一个后端：从 PMX 卡切回 Live2D 卡时，这里负责重建 Live2D 适配器
+    switchBackend('live2d').then(function () {
+      if (gen !== loadGen) { loading = false; drainAny(); return; }
+      return adapter.load(bundle);
+    }).then(function () {
+      // 新模型 load 完成、首次渲染之前：释放上一张模型在渲染器里的顶点 slot / 贴图 / 网格缓存。
+      // 不释放的话每次切卡 _vertexCount 只增不减，3 张卡后越过 65,535 → submitMesh 全部 dropped（黑屏）。
+      releaseRendererModel('live2d');
+      if (gen !== loadGen) { loading = false; drainAny(); return; }   // 已被更新的一次切卡顶掉
+      // ★ Core 版本硬要求：适配器按 `Model.getRenderOrders()`（Core R5+）算绘制顺序。
+      //   旧 App 里那份 207 KB 的 Core 没有这个 API，继续跑只会每帧抛同一个异常；
+      //   所以这里**加载完立刻判定**，给一条能直接照做的诊断并回退旧页面。
+      var model = adapter.model;
+      if (!model || typeof model.getRenderOrders !== 'function') {
+        live2dUnavailable('core-too-old',
+          new Error('Cubism Core 太旧：Model.getRenderOrders() 不存在（需要 R5 或更新）。'
+            + '当前 Core：' + corePath + '。请换成 live2dcubismcore.r5.min.js'
+            + '（云版在 rawfile/web/lib/，商店版放资源目录的 mods/）。'));
+        drainAny();
+        return;
+      }
+      loading = false;
+      loadingEl.classList.add('hidden');
+      hideLive2DNotice();
+      ZiYanHost.error = null;
+      lastModel = { kind: 'live2d', cfg: cfg };
+      hostDiagAs('live2d', 'load', 'gen=' + gen + ' urlMB='
+        + (Math.round(cfg.model3Path.length / 1048576 * 10) / 10)
+        + ' hint=' + currentHint + ' ' + rendererBrief());
+      // 真机取证：载入后 1.5s 再采一次（这时的 drawn/triangles 才有意义，用来证明模型真的画出来了）
+      var liveDiagGen = gen;
+      setTimeout(function () {
+        if (gen !== liveDiagGen || backendKind !== 'live2d' || !adapter) { return; }
+        var lst = null;
+        try { lst = (typeof adapter.getStats === 'function') ? adapter.getStats() : null; } catch (e) { lst = null; }
+        hostDiagAs('live2d', 'frame', 'gen=' + gen + ' backend=' + backendKind
+          + ' drawn=' + (lst ? (lst.drawn || 0) : '?') + ' tris=' + (lst ? (lst.triangles || 0) : '?')
+          + ' frames=' + frameStats.frames + ' ' + rendererBrief());
+      }, 1500);
+      // 模型加载完才知道画布比例 → 重新套一次取景（viewHint='auto' 依赖它）
+      applyViewHint(currentHint);
+      applyMaskPolicy();                           // 每次换卡都重新套一次遮罩策略
+      applyInitialParams(cfg);                     // 初始参数值（mouthOpen/mood…）走总线，不是映射表
+      // 待机动作默认不自动播（对齐原版：原版 model.motion('Idle') 静默失败，参数停在默认值）。
+      // 但**动作结束后的收尾**必须交给引擎：
+      //   ① 非循环动作播完 → 0.35s 淡出回绑定姿势（旧行为是 weight=0 一帧硬切，真机「啪」一下）；
+      //   ② Idle 动作本身首尾无跳变（可无缝循环）时 → 自动淡入 Idle，时间轴持续走。
+      // `setAutoIdle(true)` 只「布防」，不会在载入时起舞；第一次轻点动作播完后才可能淡入 Idle。
+      // 某些模型的 Idle 首尾差 30°（不是无缝循环），引擎 `_idleLoopSafe` 会拒绝循环 →
+      // 收尾停在绑定姿势，不会把「动作结束抽回初始帧」变成「待机每 4 秒抽回初始帧」。
+      try {
+        if (adapter && typeof adapter.setAutoIdle === 'function') { adapter.setAutoIdle(true); }
+    // 程序化待机（Live2D 通用自然待机）：显式动作播放时自动让位，无动作时呼吸/摆动/微目标/双连眨
+    if (adapter && typeof adapter.setIdleEnabled === 'function') { adapter.setIdleEnabled(true); }
+      } catch (e) { /* 待机层不可用不影响显示 */ }
+      if (IDLE_ON_LOAD) { startIdleIfPossible(); }
+      // 【临时】真机诊断：载入后 4s 报一次（渲染器模式/dpr/遮罩实现/fps），12s 再报一次稳态值
+      if (DIAG_ENABLED) {
+        diagT0 = performance.now();
+        diagFrames0 = diagFrames;
+        setTimeout(function () { diagReport('t=4s'); }, 4000);
+        setTimeout(function () {
+          diagT0 = performance.now();
+          diagFrames0 = diagFrames;
+        }, 7000);
+        setTimeout(function () { diagReport('t=12s'); }, 12000);
+      }
+      drainAny();                                  // 还有排队的请求就继续
+    }).catch(function (err) {
+      if (gen !== loadGen) { loading = false; drainAny(); return; }
+      // 2026-12-14 最终口径 v2：Live2D 加载失败（含 Core 缺失/执行失败）只显示持久占位，
+      // 不再 fatal → onError → 回退旧页面（商店版旧页面同样没有 Core，回退只会更糟）。
+      // 3D（PMX）/语音/对话保持可用，后续切 PMX 卡照常加载。
+      live2dUnavailable('load-live2d', err);
+      drainAny();
+    });
+  }
+
+  // ---- PMX / MMD 加载（2026-12-12）----
+
+  /**
+   * PMX 卡片的加载入口（ArkTS 通过 `ZiYanHost.loadModel({type:'pmx', ...})` 调进来）。
+   *
+   * 数据是**分块注入**的（EngineBridge 用 __ZIYAN_PMX_PUSH 拼出来的）：
+   *   window.__ZIYAN_PMX_DATA = { pmx:'<base64>', motion:'<base64>', idle:'<base64>',
+   *                              baseDir:'pmx', tex:['data:...', ...] }
+   *   window.__ZIYAN_PMX_PATHS = ['pmx/tex/a.png', ...]   // 与 tex 一一对应
+   *
+   * 为什么分块：一张卡可能是 3~30MB（PMX + 贴图），一次性塞进一条 runJavaScript 字符串
+   * 在 ArkWeb 上既慢又容易顶到长度上限；分块后每块 ≤1MB，顺序拼接即可。
+   */
+  function requestLoadPmx(cfg) {
+    if (!cfg || typeof cfg !== 'object') {
+      fatal('load-pmx', new Error('loadModel({type:"pmx"}) 缺少配置'));
+      return;
+    }
+    hideLive2DNotice();
+    pendingPmx = cfg;
+    pendingLoad = null;     // 最新请求优先
+    drainAny();
+  }
+
+  /** base64 → Uint8Array（PMX/VMD 是二进制，不能用 data URL 当文本读） */
+  function b64ToBytes(b64) {
+    var bin = atob(String(b64 || ''));
+    var n = bin.length;
+    var out = new Uint8Array(n);
+    for (var i = 0; i < n; i++) { out[i] = bin.charCodeAt(i); }
+    return out;
+  }
+
+  /** 路径工具：`a/b/c.png` → `a/b`；没有斜杠 → '' */
+  function dirOfPath(p) {
+    var s = String(p || '').replace(/\\/g, '/');
+    var i = s.lastIndexOf('/');
+    return i >= 0 ? s.slice(0, i) : '';
+  }
+
+  /**
+   * 从「卡根目录的相对路径」算到「PMX 目录」的相对路径（允许 `..`）。
+   * 例：baseDir='pmx'，rel='pmx/tex/体.png' → 'tex/体.png'；
+   *     rel='tex/体.png'（PMX 在卡根）→ 'tex/体.png'。
+   * PMX 里的贴图路径是相对 **PMX 所在目录** 的，所以必须用这个 key 才能命中。
+   */
+  function relFromBase(baseDir, rel) {
+    var from = String(baseDir || '').replace(/\\/g, '/').split('/').filter(function (x) { return x.length > 0; });
+    var to = String(rel || '').replace(/\\/g, '/').split('/').filter(function (x) { return x.length > 0; });
+    var i = 0;
+    while (i < from.length && i < to.length && from[i] === to[i]) { i++; }
+    var parts = [];
+    for (var k = 0; k < from.length - i; k++) { parts.push('..'); }
+    for (var j = i; j < to.length; j++) { parts.push(to[j]); }
+    return parts.join('/');
+  }
+
+  /** 一张图注册多个 key（卡根相对路径 / PMX 目录相对路径 / 文件名），PMX 里写哪种都能命中 */
+  function textureKeys(baseDir, rel) {
+    var keys = [];
+    var r = String(rel || '').replace(/\\/g, '/');
+    if (r) { keys.push(r); }
+    var fromBase = relFromBase(baseDir, r);
+    if (fromBase && keys.indexOf(fromBase) < 0) { keys.push(fromBase); }
+    var base = r.split('/').pop();
+    if (base && keys.indexOf(base) < 0) { keys.push(base); }
+    return keys;
+  }
+
+  /** 解码一张 data URL 贴图；失败只计数（适配器会回退纯色，不整卡失败） */
+  function loadImageElement(url) {
+    return new Promise(function (resolve, reject) {
+      var im = new Image();
+      im.onload = function () { resolve(im); };
+      im.onerror = function () { reject(new Error('贴图解码失败')); };
+      im.src = url;
+    });
+  }
+
+  /**
+   * PMX 贴图边长上限：**取设备的 GL_MAX_TEXTURE_SIZE**。
+   *
+   * 为什么必须这么做（2026-12-13 真机排障结论所依赖的机制）：
+    *   MMD 模型常见 4096² 贴图（某全尺寸模型有 5 张，其中一张 10.3MB），
+   *   而 WebGL 的 texImage2D 在上传超过 MAX_TEXTURE_SIZE 的贴图时**不会抛异常**，
+   *   只把错误码塞进 gl.getError()。旧代码不查错误码，于是这种贴图被当成「上传成功」，
+   *   材质采到的是一张全黑贴图 —— 用户看到的就是「模型大面积黑/不显示」，而 stats 里
+   *   materialsDrawn 还是正常的，根本看不出问题。
+   *   手机才是目标设备，所以解码后**先按设备上限降采样**再交给适配器：画质掉一点，
+   *   但一定显示得出来。拿不到设备上限时回退 2048（比 4096 安全）。
+   */
+  var PMX_TEX_MAX_FALLBACK = 2048;
+  var pmxTexLimit = PMX_TEX_MAX_FALLBACK;
+  var pmxTexDownscaled = 0;
+
+  /** 读渲染器的贴图尺寸上限（渲染器还没起来就保持上一次的值） */
+  function refreshTexLimit() {
+    if (!renderer || typeof renderer.getInfo !== 'function') { return pmxTexLimit; }
+    var lim = 0;
+    try {
+      var ri = renderer.getInfo();
+      lim = (ri && ri.maxTextureSize) ? Number(ri.maxTextureSize) : 0;
+    } catch (e) { lim = 0; }
+    if (!lim && renderer.maxTextureSize) { lim = Number(renderer.maxTextureSize); }
+    // < 256 只可能来自 mock/异常上下文：按「拿不到」处理，避免把整张图缩成 1px
+    if (!(lim >= 256)) { lim = 0; }
+    // 再钳到 4096：即使设备报 8192/16384，也没必要为一张 8K 贴图吃掉几百 MB 显存
+    pmxTexLimit = lim > 0 ? Math.min(lim, 4096) : PMX_TEX_MAX_FALLBACK;
+    return pmxTexLimit;
+  }
+
+  /** 上一次 PMX 加载里贴图解码/降采样的汇总（诊断行用） */
+  var lastPmxTex = {
+    total: 0, missing: 0, failed: [], limit: 0, downscaled: 0, decodeMs: 0,
+    bytes: 0, budget: 0, budgetDownscaled: 0
+  };
+
+  /**
+   * 解码后贴图占用的**总字节上限**（RGBA 未压缩）。
+   *
+   * 为什么除了「单张边长」还要有「总量」：
+    *   某全尺寸模型 33 张图里有 5 张 4096² —— 每张解码成 RGBA 就是 4096*4096*4 = 67 MB，
+   *   5 张 ≈ 335 MB，再加 6 张 2048²（16 MB/张）≈ 100 MB。桌面浏览器吃得下，
+   *   手机 WebView 里这已经是「GPU 纹理内存 + 图像解码缓冲」双份，直接顶到上限：
+   *   表现就是部分材质采到空纹理/黑图 —— 用户看到的「只显示头/内衣/枪的一部分」。
+   *   所以这里给解码后总量设一个手机能承受的预算（默认 128 MB），超了就从**最大的**
+   *   开始一张张对半缩，直到进预算。宁可整体降一点清晰度，也不要有材质直接消失。
+   *
+   * 可用 URL 参数 `?texbudget=64`（MB）覆盖 —— 台架/真机排障专用（同 `?diag=1` 的性质）。
+   */
+  var PMX_TEX_BUDGET_BYTES = 128 * 1024 * 1024;
+  /** 同时解码的张数上限：33 张 4096² 并发解码的峰值内存会翻倍，手机上必须限流 */
+  var PMX_TEX_DECODE_CONCURRENCY = 6;
+  /** 降采样下限：再小就糊成色块了，不如让材质用纯色兜底 */
+  var PMX_TEX_MIN_SIDE = 256;
+
+  /** 解析 `?texmax=` / `?texbudget=` 台架覆盖（非法值一律忽略） */
+  function readTexOverrides() {
+    try {
+      var q = new URLSearchParams(location.search);
+      var mx = Number(q.get('texmax'));
+      if (mx >= 256) { pmxTexLimitOverride = Math.min(mx, 8192); }
+      var bg = Number(q.get('texbudget'));
+      if (bg > 0) { PMX_TEX_BUDGET_BYTES = Math.min(bg, 2048) * 1024 * 1024; }
+      if (q.get('nodown') === '1') { pmxTexDownscaleOff = true; }
+    } catch (e) { /* 非标准协议下拿不到 query：保持默认 */ }
+  }
+  /** `?texmax=` 覆盖（0 = 不覆盖，用设备实际上限） */
+  var pmxTexLimitOverride = 0;
+  /** `?nodown=1` = 关掉降采样（复现「没有这道兜底时」的行为，台架 A/B 用） */
+  var pmxTexDownscaleOff = false;
+
+  /** 一张贴图解码后的 RGBA 字节数 */
+  function texBytesOf(img) {
+    var w = img.naturalWidth || img.width || 0;
+    var h = img.naturalHeight || img.height || 0;
+    return (w > 0 && h > 0) ? (w * h * 4) : 0;
+  }
+
+  /** 把图缩到 maxSide 以内；返回 { img, shrunk } */
+  function shrinkTo(img, maxSide) {
+    var w = img.naturalWidth || img.width || 0;
+    var h = img.naturalHeight || img.height || 0;
+    if (!(w > 0) || !(h > 0) || maxSide <= 0) { return { img: img, shrunk: false }; }
+    if (w <= maxSide && h <= maxSide) { return { img: img, shrunk: false }; }
+    var side = Math.max(PMX_TEX_MIN_SIDE, Math.floor(maxSide));
+    if (Math.max(w, h) <= side) { return { img: img, shrunk: false }; }
+    var k = side / Math.max(w, h);
+    try {
+      var cv = document.createElement('canvas');
+      cv.width = Math.max(1, Math.floor(w * k));
+      cv.height = Math.max(1, Math.floor(h * k));
+      var ctx = cv.getContext('2d');
+      if (!ctx) { return { img: img, shrunk: false }; }
+      ctx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in ctx) { ctx.imageSmoothingQuality = 'high'; }
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      return { img: cv, shrunk: true };
+    } catch (e) {
+      return { img: img, shrunk: false };
+    }
+  }
+
+  /** 把一组贴图按预算从大到小降采样，直到总量 ≤ budget；返回降采样张数 */
+  function enforceTexBudget(list, budget) {
+    var total = 0;
+    for (var i = 0; i < list.length; i++) { total += texBytesOf(list[i].img); }
+    if (total <= budget) { return 0; }
+    // 从最大的开始降：同一预算下，缩 1 张 4096² 省 50MB，比缩 20 张 256² 有效得多
+    var order = [];
+    for (var j = 0; j < list.length; j++) { order.push(list[j]); }
+    order.sort(function (a, b) { return texBytesOf(b.img) - texBytesOf(a.img); });
+    var shrunk = 0;
+    for (var k = 0; k < order.length && total > budget; k++) {
+      var it = order[k];
+      for (var guard = 0; guard < 6 && total > budget; guard++) {
+        var w = it.img.naturalWidth || it.img.width || 0;
+        var h = it.img.naturalHeight || it.img.height || 0;
+        if (!(w > 0) || !(h > 0) || Math.max(w, h) <= PMX_TEX_MIN_SIDE) { break; }
+        var before = texBytesOf(it.img);
+        var r = shrinkTo(it.img, Math.max(PMX_TEX_MIN_SIDE, Math.floor(Math.max(w, h) / 2)));
+        if (!r.shrunk) { break; }
+        var after = texBytesOf(r.img);
+        if (after >= before) { break; }
+        it.img = r.img;
+        total -= (before - after);
+        shrunk++;
+      }
+    }
+    return shrunk;
+  }
+
+  /**
+   * 解码全部贴图 → 适配器要的 images 映射（key → Image / canvas）。
+   *
+   * 三步（每一步都是为了「大贴图在手机上也要能显示」）：
+   *   ① 限流解码：最多 PMX_TEX_DECODE_CONCURRENCY 张同时解，避免 33 张大图并发把内存打爆；
+   *   ② 单张按设备 GL_MAX_TEXTURE_SIZE 缩小（超过上限的贴图 WebGL 传不上，只会画黑）；
+   *   ③ 总量按 PMX_TEX_BUDGET_BYTES 从最大的开始再缩（手机显存/解码内存是硬约束）。
+   *
+   * @returns {Promise<{images:Object, missing:number, total:number, failed:string[]}>}
+   */
+  function decodePmxTextures(data, cfg) {
+    var urls = data.tex || [];
+    var paths = window.__ZIYAN_PMX_PATHS || cfg.textures || [];
+    var baseDir = typeof cfg.baseDir === 'string' ? cfg.baseDir : '';
+    var images = {};
+    var missing = 0;
+    var failed = [];
+    var decoded = [];   // { rel, img }
+    var t0 = performance.now();
+    pmxTexDownscaled = 0;
+    readTexOverrides();
+    refreshTexLimit();
+    if (pmxTexLimitOverride > 0) { pmxTexLimit = Math.min(pmxTexLimitOverride, 8192); }
+    lastPmxTex = {
+      total: urls.length, missing: 0, failed: [], limit: pmxTexLimit, downscaled: 0, decodeMs: 0,
+      bytes: 0, budget: PMX_TEX_BUDGET_BYTES, budgetDownscaled: 0
+    };
+    if (!urls.length) { return Promise.resolve({ images: images, missing: 0, total: 0 }); }
+
+    var next = 0;
+    function worker() {
+      if (next >= urls.length) { return Promise.resolve(); }
+      var idx = next++;
+      var rel = paths[idx] || ('#' + idx);
+      return loadImageElement(urls[idx]).then(function (img) {
+        var use = img;
+        if (!pmxTexDownscaleOff) {
+          var r = shrinkTo(img, pmxTexLimit);
+          use = r.img;
+          if (r.shrunk) { pmxTexDownscaled++; }
+        }
+        decoded.push({ rel: rel, img: use });
+        return worker();
+      }).catch(function () {
+        missing++;
+        if (failed.length < 10) { failed.push(rel); }
+        return worker();
+      });
+    }
+    var workers = [];
+    var n = Math.min(PMX_TEX_DECODE_CONCURRENCY, urls.length);
+    for (var w = 0; w < n; w++) { workers.push(worker()); }
+
+    return Promise.all(workers).then(function () {
+      // ③ 总量预算：从最大的开始降，直到进预算
+      var budgetShrunk = 0;
+      if (!pmxTexDownscaleOff) {
+        budgetShrunk = enforceTexBudget(decoded, PMX_TEX_BUDGET_BYTES);
+        pmxTexDownscaled += budgetShrunk;
+      }
+      var bytes = 0;
+      for (var i = 0; i < decoded.length; i++) {
+        var it = decoded[i];
+        bytes += texBytesOf(it.img);
+        var keys = textureKeys(baseDir, it.rel);
+        for (var k = 0; k < keys.length; k++) { images[keys[k]] = it.img; }
+      }
+      lastPmxTex.missing = missing;
+      lastPmxTex.failed = failed;
+      lastPmxTex.downscaled = pmxTexDownscaled;
+      lastPmxTex.budgetDownscaled = budgetShrunk;
+      lastPmxTex.bytes = bytes;
+      lastPmxTex.decodeMs = Math.round(performance.now() - t0);
+      return { images: images, missing: missing, total: urls.length, failed: failed };
+    });
+  }
+
+  /**
+   * PMX 体检一行（真机唯一可靠回读通道：`vitsHost.onDiag` → `files/diag.log`）。
+   *
+   * 覆盖三层，任何一层出问题都能从这一行定位：
+   *   ① 贴图层：tex{used/loaded/missing/failed} + 解码层 decoded + 降采样数 + 缺失清单；
+   *   ② 提交层：drawn（本帧画了几个材质块）/ tris / solid 纯色兜底 / noTex 完全没提交 /
+   *      hidA 因 alpha 被隐藏 / texFail 纹理上传失败；
+   *   ③ 设备层：gl{maxTex}（4096 贴图到底能不能传）+ depth（前后遮挡是否正确）。
+   */
+  function pmxDiagLine(tag) {
+    try {
+      if (!pmxAdapter) { return 'no-adapter'; }
+      var info = typeof pmxAdapter.getInfo === 'function' ? pmxAdapter.getInfo() : null;
+      if (!info) { return 'no-info'; }
+      var tr = info.texturesReport || null;
+      var st = pmxAdapter.stats || {};
+      var ri = (renderer && typeof renderer.getInfo === 'function') ? renderer.getInfo() : null;
+      var rs = ri && ri.stats ? ri.stats : null;
+      var parts = [];
+      parts.push('tag=' + tag);
+      parts.push('v=' + info.vertices + ' tri=' + info.triangles
+        + ' mat=' + (info.materials && info.materials.total !== undefined
+          ? info.materials.total : info.materials) + ' batches=' + info.batches);
+      parts.push('tex{ref=' + (tr ? tr.referenced : '?') + ' used=' + (tr ? tr.used : '?')
+        + ' loaded=' + (tr ? tr.loaded : '?') + ' missing=' + (tr ? tr.missing : '?')
+        + ' failed=' + (tr ? tr.failed : '?') + ' channels=' + lastPmxTex.total
+        + ' decodeFail=' + lastPmxTex.missing + ' downscale=' + lastPmxTex.downscaled
+        + ' budgetDown=' + lastPmxTex.budgetDownscaled
+        + ' decodedMB=' + (Math.round(lastPmxTex.bytes / 1048576 * 10) / 10)
+        + ' budgetMB=' + (Math.round(lastPmxTex.budget / 1048576 * 10) / 10)
+        + ' decodeMs=' + lastPmxTex.decodeMs + '}');
+      parts.push('draw{drawn=' + (st.materialsDrawn || 0) + ' tris=' + Math.round(st.trianglesDrawn || 0)
+        + ' solid=' + (st.solidFallbacks || 0) + ' noTex=' + (st.skippedNoTexture || 0)
+        + ' hidA=' + (st.hiddenByAlpha || 0) + ' hidU=' + (st.hiddenByUser || 0)
+        + ' behind=' + (st.skippedBehindCamera || 0) + '}');
+      if (ri) {
+        parts.push('gl{kind=' + ri.kind + ' maxTex=' + (ri.maxTextureSize || 0)
+          + ' texCount=' + ri.textures + ' depth=' + ri.depth
+          + ' texUpFail=' + ((rs && rs.textureUploadErrors) || 0)
+          + ' oversize=' + ((rs && rs.textureOversize) || 0)
+          + ' verts=' + ri.vertices + '/' + ri.maxVertices
+          + ' dropped=' + ((rs && rs.dropped) || 0)
+          + ' missingTex=' + ((rs && rs.missingTexture) || 0) + '}');
+      }
+      var cam = info.camera || null;
+      parts.push('cam{dist=' + (cam ? Math.round(cam.dist * 100) / 100 : '?')
+        + ' ortho=' + (cam ? Math.round(cam.orthoScale * 1000) / 1000 : '?') + '}');
+      if (info.materials && typeof info.materials === 'object') {
+        parts.push('mat{total=' + info.materials.total + ' visible=' + info.materials.visible
+          + ' hidAlpha=' + info.materials.hiddenByAlpha + '}');
+      }
+      if (info.baked && info.baked.present) {
+        var bk = info.baked;
+        parts.push('baked{rig=' + (bk.rig && bk.rig.present ? 1 : 0)
+          + ' expr=' + (bk.expressions && bk.expressions.present ? 1 : 0)
+          + ' mat=' + (bk.materials && bk.materials.present ? 1 : 0)
+          + ' idle=' + (bk.idle && bk.idle.present ? 1 : 0)
+          + ' report=' + (bk.report && bk.report.present ? 1 : 0) + '}');
+      }
+      if (lastPmxTex.limit) { parts.push('limit=' + lastPmxTex.limit); }
+      // 缺失清单（适配器视角 + 解码视角）：中文名 / 大小写 / 超限都在这里现形
+      var miss = [];
+      if (tr && tr.entries) {
+        for (var i = 0; i < tr.entries.length; i++) {
+          var e = tr.entries[i];
+          if (e.status !== 'ok') {
+            miss.push(e.index + ':' + e.path + '(' + (e.error || e.status) + ')');
+          }
+        }
+      }
+      if (miss.length > 0) {
+        parts.push('MISS[' + miss.slice(0, 8).join(' | ') + (miss.length > 8 ? ' +' + (miss.length - 8) : '') + ']');
+      }
+      if (lastPmxTex.failed.length > 0) {
+        parts.push('DECODE_FAIL[' + lastPmxTex.failed.join(' | ') + ']');
+      }
+      return parts.join(' ');
+    } catch (e) {
+      return 'diag-failed ' + (e && e.message ? e.message : e);
+    }
+  }
+
+  /**
+   * v3 report.json 诊断行（只进 diag，不参与渲染）：counts / coverage / sdef /
+   * textures.bytesDecoded / warnings 计数 + 第一条告警。
+   */
+  function bakedReportLine(rep) {
+    try {
+      if (!rep || typeof rep !== 'object') { return 'none'; }
+      var c = rep.counts || {};
+      var cov = rep.coverage || {};
+      var tex = rep.textures || {};
+      var warns = Array.isArray(rep.warnings) ? rep.warnings : [];
+      var errs = Array.isArray(rep.errors) ? rep.errors : [];
+      var parts = [];
+      parts.push('counts{v=' + (c.vertices === undefined ? '?' : c.vertices)
+        + ' tri=' + (c.triangles === undefined ? '?' : c.triangles)
+        + ' mat=' + (c.materials === undefined ? '?' : c.materials)
+        + ' bones=' + (c.bones === undefined ? '?' : c.bones)
+        + ' morphs=' + (c.morphs === undefined ? '?' : c.morphs)
+        + ' rb=' + (c.rigidBodies === undefined ? '?' : c.rigidBodies)
+        + ' j=' + (c.joints === undefined ? '?' : c.joints) + '}');
+      parts.push('coverage{key=' + (cov.keyBones || '?') + ' blink=' + cov.blink
+        + ' mouth=' + cov.mouth + ' blush=' + cov.blush + '}');
+      parts.push('sdef=' + (rep.sdef === true));
+      parts.push('textures{bytesDecoded=' + (tex.bytesDecoded === undefined ? '?' : tex.bytesDecoded)
+        + ' used=' + (tex.used === undefined ? '?' : tex.used)
+        + ' loaded=' + (tex.loaded === undefined ? '?' : tex.loaded)
+        + ' missing=' + (Array.isArray(tex.missing) ? tex.missing.length : '?') + '}');
+      parts.push('warnings=' + warns.length + (warns.length > 0 ? '[' + shorten(warns[0]) + ']' : ''));
+      parts.push('errors=' + errs.length);
+      return parts.join(' ');
+    } catch (e) {
+      return 'report-failed ' + (e && e.message ? e.message : e);
+    }
+  }
+
+  function drainLoadPmx() {
+    if (!pendingPmx || !booted) { return; }
+    var cfg = pendingPmx;
+    pendingPmx = null;
+    loading = true;
+    var gen = ++loadGen;
+    currentHint = typeof cfg.viewHint === 'string' ? cfg.viewHint : 'auto';
+    view.scale = 1;
+    view.offX = 0;
+    view.offY = 0;
+    ZiYanHost.stopLipSync();
+    ZiYanHost.error = null;
+    loadingEl.classList.remove('hidden');
+
+    var data = window.__ZIYAN_PMX_DATA;
+    if (!data || !data.pmx) {
+      loading = false;
+      hostDiag('fail', '缺少 __ZIYAN_PMX_DATA（ArkTS 没注入 / 注入失败）');
+      fatal('load-pmx', new Error('缺少 __ZIYAN_PMX_DATA（ArkTS 没注入 / 注入失败）'));
+      drainAny();
+      return;
+    }
+    // v3 烘焙数据（App 侧 PmxLoader 读文本注入；对象或 JSON 字符串都接受）
+    var bakedRaw = data.baked && typeof data.baked === 'object' ? data.baked : null;
+    var baked = null;
+    if (bakedRaw) {
+      baked = {};
+      var bakedKeys = ['rig', 'expressions', 'materials', 'idle', 'report'];
+      for (var bk = 0; bk < bakedKeys.length; bk++) {
+        var bkey = bakedKeys[bk];
+        var bval = bakedRaw[bkey];
+        if (typeof bval === 'string' && bval.length > 0) {
+          try { baked[bkey] = JSON.parse(bval); } catch (eBaked) { baked[bkey] = null; }
+        } else if (bval && typeof bval === 'object') {
+          baked[bkey] = bval;
+        } else {
+          baked[bkey] = null;
+        }
+      }
+      if (!baked.rig && !baked.expressions && !baked.materials && !baked.idle && !baked.report) { baked = null; }
+    }
+    // 注入侧的体检：tex 通道数 vs 路径表长度（对不上说明分块注入中途断了）
+    hostDiag('begin', 'pmxB64=' + data.pmx.length + ' texChannels=' + (data.tex ? data.tex.length : 0)
+      + ' paths=' + ((window.__ZIYAN_PMX_PATHS || []).length)
+      + ' baseDir=' + (typeof cfg.baseDir === 'string' ? cfg.baseDir : '-')
+      + ' gl=' + (renderer && renderer.getInfo ? ('maxTex=' + (renderer.getInfo().maxTextureSize || 0)) : '?'));
+    loadingEl.textContent = '解码 PMX…（' + Math.round(data.pmx.length / 1048576) + ' MB base64）';
+
+    var t0 = performance.now();
+    switchBackend('pmx').then(function () {
+      if (gen !== loadGen) { loading = false; drainAny(); return; }
+      var bytes = b64ToBytes(data.pmx);
+      var motionB64 = data.motion || '';
+      var idleB64 = data.idle || '';
+      return decodePmxTextures(data, cfg).then(function (tex) {
+        if (gen !== loadGen) { loading = false; drainAny(); return; }
+        loadingEl.textContent = '解析 PMX 并上传贴图…';
+        // PMX 的贴图路径在适配器里只用于报告/回调；真正图片由 images 映射提供
+        var bundle = {
+          source: bytes,
+          baseDir: (typeof cfg.baseDir === 'string' && cfg.baseDir.length > 0) ? cfg.baseDir : 'card:/',
+          images: tex.images,
+          projection: 'orthographic',
+          background: BACKGROUND,
+          // 3D 的「看全模型」：auto-fit 占视口 88%，与 2D 的 bust/full 档位是两套坐标系
+          fitFraction: 0.88
+        };
+        // v3：烘焙文件优先（没有就不传 baked → 适配器回退运行时推断）
+        if (baked) { bundle.baked = baked; }
+        // manifest.contents.anim.expressionsMap / hide（显式配置，现在就生效）
+        if (cfg.expressionsMap && typeof cfg.expressionsMap === 'object'
+            && Object.keys(cfg.expressionsMap).length > 0) {
+          bundle.expressions = cfg.expressionsMap;
+        }
+        if (Array.isArray(cfg.hide) && cfg.hide.length > 0) { bundle.hide = cfg.hide; }
+        return adapter.load(bundle).then(function () {
+          // 新模型 load 完成、首次渲染之前：释放上一张模型在渲染器里的顶点 slot / 贴图 / 网格缓存
+          // （不释放 → 切 3 张卡后越过 65,535 顶点预算，submitMesh 全 dropped；贴图也永不 deleteTexture）
+          releaseRendererModel('pmx');
+          if (gen !== loadGen) { loading = false; drainAny(); return; }
+          lastModel = { kind: 'pmx', cfg: cfg };
+          var info = (typeof adapter.getInfo === 'function') ? adapter.getInfo() : null;
+          var tr = info && info.texturesReport ? info.texturesReport : null;
+          pmxAnimAttach(adapter,
+            motionB64.length > 0 ? b64ToBytes(motionB64) : null,
+            idleB64.length > 0 ? b64ToBytes(idleB64) : null);
+          pmxAnim.label = (typeof cfg.modelName === 'string' ? cfg.modelName : '')
+            + (motionB64.length > 0 ? ' +motion' : '') + (idleB64.length > 0 ? ' +idle' : '');
+          loading = false;
+          loadingEl.classList.add('hidden');
+          hideLive2DNotice();
+          ZiYanHost.error = null;
+          // 模型加载完才知道包围盒 → 套一次相机取景（PMX 用 _computeFit，applyViewHint 只更新统计）
+          applySize(vpWidth(), vpHeight(), vpDpr());
+          applyViewHint(currentHint);
+          coverProbe.lastPmx = {
+            ms: Math.round(performance.now() - t0),
+            vertices: info ? info.vertices : 0,
+            triangles: info ? info.triangles : 0,
+            materials: info ? info.materials : 0,
+            texturesUsed: tr ? tr.used : 0,
+            texturesLoaded: tr ? tr.loaded : 0,
+            texturesMissing: tr ? tr.missing : (tex.missing || 0),
+            projection: info ? info.projection : '',
+            camera: info ? info.camera : null,
+            warnings: info ? (info.warnings || []).slice(0, 5) : []
+          };
+          frameStats.mode = 'webgl';
+          frameStats.backend = 'pmx';
+          // ★ 真机取证（2026-12-13）：加载完成立刻回传一次（贴图报告是这一刻最完整），
+          //   再在 ~1.2s / ~3.5s 各回传一次 —— 那时渲染循环已经跑了十几帧，
+          //   adapter.stats 里的 materialsDrawn / trianglesDrawn 才是有效值。
+          //   没有这两个采样点，真机上根本分不清「贴图没加载」和「材质被跳过」。
+          hostDiag('load', pmxDiagLine('load') + ' t=' + (performance.now() - t0).toFixed(0) + 'ms');
+          if (baked) {
+            hostDiag('baked', 'rig=' + (baked.rig ? 1 : 0) + ' expressions=' + (baked.expressions ? 1 : 0)
+              + ' materials=' + (baked.materials ? 1 : 0) + ' idle=' + (baked.idle ? 1 : 0)
+              + ' report=' + (baked.report ? 1 : 0)
+              + ' expressionsMap=' + (cfg.expressionsMap && typeof cfg.expressionsMap === 'object'
+                ? Object.keys(cfg.expressionsMap).length : 0)
+              + ' hide=' + (Array.isArray(cfg.hide) ? cfg.hide.length : 0));
+          }
+          if (baked && baked.report) {
+            hostDiag('report', bakedReportLine(baked.report));
+          }
+          var diagGen = gen;
+          setTimeout(function () {
+            if (gen !== diagGen) { return; }
+            hostDiag('frame', pmxDiagLine('frame'));
+          }, 1200);
+          setTimeout(function () {
+            if (gen !== diagGen) { return; }
+            hostDiag('steady', pmxDiagLine('steady'));
+          }, 3500);
+          drainAny();
+        });
+      });
+    }).catch(function (err) {
+      if (gen !== loadGen) { loading = false; drainAny(); return; }
+      loading = false;
+      // 失败也要留证据：贴图/解码/适配器哪一层报的错，写进 diag.log 才能事后查
+      hostDiag('fail', (err && err.message ? err.message : String(err)));
+      // 与其它后端一致：可读占位 + vitsHost.onError('ENGINE:...') → ArkTS 回退旧页面
+      fatal('load-pmx', err);
+      drainAny();
+    });
+  }
+
+  /** 视口尺寸小工具（applySize 需要三个数字，这里只为可读性） */
+  function vpWidth() { return viewport().w; }
+  function vpHeight() { return viewport().h; }
+  function vpDpr() { return viewport().dpr; }
+
+  /* ────────────────────────── PMX 动作播放（VMD） ──────────────────────────
+   *
+   * 用户 2026-12-12 验收要求：动作播完不能「啪」一下弹回初始姿势，必须淡出衔接。
+   * 具体语义（本段代码就是契约）：
+   *   1) 一次性动作（main）播完：
+   *        - 有循环动作（idle）→ 0.35s 淡入循环动作**当前时间轴**（不回第 0 帧）；
+   *        - 没有循环动作     → 0.35s 淡出回绑定姿势（不是 resetBones 硬切）；
+   *   2) 显式 stop → 同样走 0.35s 淡出（stopPmxAnim）。
+   *   3) 淡入/淡出都是「每帧把目标姿势与起点姿势 slerp/lerp」，权重 smoothstep（两端速度为 0）。
+   *
+   * 为什么淡入要动「循环动作自己的时间轴」：
+   *   一次性动作播放期间，循环动作虽然不写模型，但我们仍按 dt 累加它的 loopClock；
+   *   淡入时从 loopClock % duration 开始 —— 这样它看起来「一直在待机」，而不是每次都从 0 帧起。
+   */
+
+  function pmxAnimDetach() {
+    try {
+      if (pmxAnim.main && typeof pmxAnim.main.dispose === 'function') { pmxAnim.main.dispose(); }
+      if (pmxAnim.loop && typeof pmxAnim.loop.dispose === 'function') { pmxAnim.loop.dispose(); }
+    } catch (e) { /* 忽略 */ }
+    pmxAnim.main = null;
+    pmxAnim.loop = null;
+    pmxAnim.fromRot = null;
+    pmxAnim.fromTrans = null;
+    pmxAnim.fromMorph = null;
+    pmxAnim.prevRot = null;
+    pmxAnim.prevPos = null;
+    pmxAnim.mode = 'none';
+    pmxAnim.fadeT = 0;
+    pmxAnim.loopClock = 0;
+    pmxAnim.boneCount = 0;
+    pmxAnim.morphCount = 0;
+  }
+
+  /** 用当前姿势填满淡入/淡出起点快照 */
+  function pmxSnapshotFrom(a) {
+    var sk = a.skeleton;
+    if (!sk) { return false; }
+    var n = sk.count;
+    pmxAnim.boneCount = n;
+    if (!pmxAnim.fromRot || pmxAnim.fromRot.length !== n * 4) { pmxAnim.fromRot = new Float32Array(n * 4); }
+    if (!pmxAnim.fromTrans || pmxAnim.fromTrans.length !== n * 3) { pmxAnim.fromTrans = new Float32Array(n * 3); }
+    pmxAnim.fromRot.set(sk.localRot);
+    pmxAnim.fromTrans.set(sk.localTrans);
+    var ms = a.morphState;
+    pmxAnim.morphCount = ms ? ms.count : 0;
+    if (ms && ms.count > 0) {
+      if (!pmxAnim.fromMorph || pmxAnim.fromMorph.length !== ms.count) {
+        pmxAnim.fromMorph = new Float32Array(ms.count);
+      }
+      pmxAnim.fromMorph.set(ms.weights);
+    }
+    return true;
+  }
+
+  /** smoothstep：t∈[0,1] → 权重，两端导数为 0（起步/收尾都不突兀） */
+  function pmxEase(t) {
+    var x = t < 0 ? 0 : (t > 1 ? 1 : t);
+    return x * x * (3 - 2 * x);
+  }
+
+  function pmxSlerp(ax, ay, az, aw, bx, by, bz, bw, w, out) {
+    var dot = ax * bx + ay * by + az * bz + aw * bw;
+    if (dot < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; dot = -dot; }
+    if (dot > 0.9995) {
+      // 极近：线性插值 + 归一化，避免 acos 数值抖动
+      out[0] = ax + (bx - ax) * w;
+      out[1] = ay + (by - ay) * w;
+      out[2] = az + (bz - az) * w;
+      out[3] = aw + (bw - aw) * w;
+    } else {
+      var th = Math.acos(dot);
+      var s = Math.sin(th) || 1;
+      var k0 = Math.sin((1 - w) * th) / s;
+      var k1 = Math.sin(w * th) / s;
+      out[0] = ax * k0 + bx * k1;
+      out[1] = ay * k0 + by * k1;
+      out[2] = az * k0 + bz * k1;
+      out[3] = aw * k0 + bw * k1;
+    }
+    var len = Math.hypot(out[0], out[1], out[2], out[3]) || 1;
+    out[0] /= len; out[1] /= len; out[2] /= len; out[3] /= len;
+  }
+
+  var PMX_SLERP_SCRATCH = new Float32Array(4);
+
+  /**
+   * 把「当前姿势」（动画刚写入的）按权重 w 与快照姿势混合：
+   *   w=0 → 完全用快照（淡入起点/淡出起点），w=1 → 完全用当前动画姿势。
+   * 淡出时目标 = 绑定姿势（identity），通过传 targetBones=false 走同一段代码。
+   */
+  function pmxBlendFromSnapshot(a, w) {
+    var sk = a.skeleton;
+    if (!sk) { return; }
+    var n = sk.count;
+    var fromRot = pmxAnim.fromRot;
+    var fromTrans = pmxAnim.fromTrans;
+    if (!fromRot || !fromTrans) { return; }
+    var cur = sk.localRot;
+    var curT = sk.localTrans;
+    var out = PMX_SLERP_SCRATCH;
+    for (var i = 0; i < n; i++) {
+      var i4 = i * 4;
+      if (w >= 1) { continue; }
+      if (w <= 0) {
+        cur[i4] = fromRot[i4]; cur[i4 + 1] = fromRot[i4 + 1];
+        cur[i4 + 2] = fromRot[i4 + 2]; cur[i4 + 3] = fromRot[i4 + 3];
+      } else {
+        pmxSlerp(fromRot[i4], fromRot[i4 + 1], fromRot[i4 + 2], fromRot[i4 + 3],
+          cur[i4], cur[i4 + 1], cur[i4 + 2], cur[i4 + 3], w, out);
+        cur[i4] = out[0]; cur[i4 + 1] = out[1]; cur[i4 + 2] = out[2]; cur[i4 + 3] = out[3];
+      }
+      var i3 = i * 3;
+      curT[i3] = fromTrans[i3] + (curT[i3] - fromTrans[i3]) * w;
+      curT[i3 + 1] = fromTrans[i3 + 1] + (curT[i3 + 1] - fromTrans[i3 + 1]) * w;
+      curT[i3 + 2] = fromTrans[i3 + 2] + (curT[i3 + 2] - fromTrans[i3 + 2]) * w;
+    }
+    // morph 也按同一权重混合（一次性动作的表情不该在结束时瞬间消失）
+    var ms = a.morphState;
+    var fromM = pmxAnim.fromMorph;
+    if (ms && fromM && fromM.length === ms.count) {
+      var changed = false;
+      for (var m = 0; m < ms.count; m++) {
+        var target = fromM[m] + (ms.weights[m] - fromM[m]) * w;
+        if (Math.abs(target - ms.weights[m]) > 1e-6) { ms.weights[m] = target; changed = true; }
+      }
+      if (changed) {
+        if (typeof a._rebuildMorphs === 'function') { a._rebuildMorphs(); }
+      }
+    }
+    a._poseDirty = true;
+  }
+
+  /** 淡出到绑定姿势：直接写 localRot/localTrans（不调 resetBones，避免硬切） */
+  function pmxBlendToBind(a, w) {
+    var sk = a.skeleton;
+    if (!sk) { return; }
+    var n = sk.count;
+    var fromRot = pmxAnim.fromRot;
+    var fromTrans = pmxAnim.fromTrans;
+    if (!fromRot || !fromTrans) { return; }
+    var cur = sk.localRot;
+    var curT = sk.localTrans;
+    var out = PMX_SLERP_SCRATCH;
+    var k = 1 - w;
+    for (var i = 0; i < n; i++) {
+      var i4 = i * 4;
+      pmxSlerp(fromRot[i4], fromRot[i4 + 1], fromRot[i4 + 2], fromRot[i4 + 3],
+        0, 0, 0, 1, w, out);
+      cur[i4] = out[0]; cur[i4 + 1] = out[1]; cur[i4 + 2] = out[2]; cur[i4 + 3] = out[3];
+      var i3 = i * 3;
+      curT[i3] = fromTrans[i3] * k;
+      curT[i3 + 1] = fromTrans[i3 + 1] * k;
+      curT[i3 + 2] = fromTrans[i3 + 2] * k;
+    }
+    var ms = a.morphState;
+    var fromM = pmxAnim.fromMorph;
+    if (ms && fromM && fromM.length === ms.count) {
+      var changed = false;
+      for (var m = 0; m < ms.count; m++) {
+        var target = fromM[m] * k;
+        if (Math.abs(target - ms.weights[m]) > 1e-6) { ms.weights[m] = target; changed = true; }
+      }
+      if (changed && typeof a._rebuildMorphs === 'function') { a._rebuildMorphs(); }
+    }
+    a._poseDirty = true;
+  }
+
+  /**
+   * 装载 VMD 动作。motionBytes = 一次性动作，idleBytes = 循环动作（都可为 null）。
+   * 两者都为空 → 静态绑定姿势（保留 PMX 仍可正常显示）。
+   */
+  function pmxAnimAttach(a, motionBytes, idleBytes) {
+    pmxAnimDetach();
+    if (!motionBytes && !idleBytes) { return; }
+    var PlayerCtor = Z.VmdPlayer;
+    try {
+      if (idleBytes && typeof PlayerCtor === 'function') {
+        pmxAnim.loop = new PlayerCtor(a, { fuzzy: true, warn: false });
+        pmxAnim.loop.load(idleBytes);
+      }
+      if (motionBytes && typeof PlayerCtor === 'function') {
+        pmxAnim.main = new PlayerCtor(a, { fuzzy: true, warn: false });
+        pmxAnim.main.load(motionBytes);
+        pmxAnim.main.play({ loop: false });
+        pmxAnim.mode = 'main';
+      } else if (pmxAnim.loop) {
+        pmxAnim.loop.play({ loop: true });
+        pmxAnim.mode = 'loop';
+      }
+    } catch (e) {
+      // 动作坏掉不能影响模型显示：清掉播放器，退回绑定姿势
+      pmxAnimDetach();
+      pmxAnim.mode = 'none';
+      try { if (a && typeof a.resetBones === 'function') { a.resetBones(); } } catch (e2) { /* 忽略 */ }
+      if (window.__ZIYAN_ENGINE_ERROR__ === undefined) {
+        window.__ZIYAN_PMX_ANIM_ERROR__ = shorten(e && e.message ? e.message : e);
+      }
+      return;
+    }
+    pmxSnapshotFrom(a);   // 初始起点（后面第一次淡出会用新的快照覆盖）
+    pmxAnim.totalFrames = 0;
+    pmxAnim.metrics = [];
+    pmxAnim.maxJumpDeg = 0;
+    pmxAnim.maxVertexDisp = 0;
+    pmxAnim.prevRot = null;
+    pmxAnim.prevPos = null;
+  }
+
+  /** 当前姿势 vs 淡入起点快照的最大骨骼夹角（度）——决定淡入要多长 */
+  function pmxMaxAngleToSnapshot(a) {
+    var sk = a.skeleton;
+    var from = pmxAnim.fromRot;
+    if (!sk || !from || from.length !== sk.localRot.length) { return 0; }
+    var cur = sk.localRot;
+    var max = 0;
+    for (var i = 0; i < cur.length; i += 4) {
+      var d = pmxQuatAngleDeg(from[i], from[i + 1], from[i + 2], from[i + 3],
+        cur[i], cur[i + 1], cur[i + 2], cur[i + 3]);
+      if (d > max) { max = d; }
+    }
+    return max;
+  }
+
+  /** 当前姿势 vs 绑定姿势（identity）的最大骨骼夹角（度） */
+  function pmxMaxAngleToBind(a) {
+    var sk = a.skeleton;
+    if (!sk) { return 0; }
+    var cur = sk.localRot;
+    var max = 0;
+    for (var i = 0; i < cur.length; i += 4) {
+      var w = Math.abs(cur[i + 3]);
+      if (w > 1) { w = 1; }
+      var d = 2 * Math.acos(w) * 180 / Math.PI;
+      if (d > max) { max = d; }
+    }
+    return max;
+  }
+
+  /**
+   * 淡入时长：**下限 0.35s**，姿势差大时自动拉长到「每帧 ≤5°」。
+   *
+   * 为什么需要自适应：0.35s 内跨 130° 的姿势 = 平均 12.5°/帧 —— 虽然连续，视觉上仍像快闪；
+   * 用户验收口径是「相邻帧最大跳变 < 5°」。它不改变「淡入」这个行为，只把总时长拉长，
+   * 而且只对「淡入循环动作」生效；淡出回绑定姿势仍严格用 0.35s（用户明确指定）。
+   */
+  function pmxFadeDurationFor(gapDeg) {
+    // smoothstep 峰值速率 = 1.5/dur；每帧 Δ≈gap*1.5*dt/dur ≤ 5° → dur ≥ gap*0.010
+    var dur = gapDeg * 0.011;
+    if (dur < 0.35) { dur = 0.35; }
+    if (dur > 2.5) { dur = 2.5; }
+    return Math.round(dur * 1000) / 1000;
+  }
+
+  /** 一次性动作播完：决定「淡入循环」还是「淡出到绑定」 */
+  function pmxBeginEndTransition() {
+    var a = adapter;
+    if (!a) { pmxAnim.mode = 'none'; return; }
+    pmxSnapshotFrom(a);
+    pmxAnim.fadeT = 0;
+    if (pmxAnim.loop) {
+      try {
+        var st = pmxAnim.loop.getState();
+        var dur = st && st.duration > 0 ? st.duration : 0;
+        // 循环动作自己的时间轴：一次性动作播放期间一直在累加，取模后接着走
+        var t = dur > 0 ? (pmxAnim.loopClock % dur) : 0;
+        pmxAnim.loop.play({ loop: true });
+        if (t > 0) { pmxAnim.loop.seek(t); }
+        // 循环动作已写进模型 → 量一下「结束姿势 ↔ 循环姿势」差多少，决定淡入时长
+        pmxAnim.fadeDur = pmxFadeDurationFor(pmxMaxAngleToSnapshot(a));
+      } catch (e) { /* 循环动作起不来就只淡出 */ }
+      pmxAnim.mode = 'fadeIn';
+    } else {
+      pmxAnim.fadeDur = 0.35;   // 用户指定：淡出回绑定姿势 0.35s
+      pmxAnim.mode = 'fadeOut';
+    }
+  }
+
+  /** 每帧驱动 PMX 动作（在 adapter.update 之前调用：本帧写入的姿势由 update 蒙皮） */
+  function pmxAnimFrame(dtSeconds) {
+    var a = pmxAdapter;
+    if (!a || pmxAnim.mode === 'none' || pmxAnim.mode === 'idle') { return; }
+    var dt = dtSeconds > 0 ? dtSeconds : 0;
+    pmxAnim.loopClock += dt;
+    if (pmxAnim.mode === 'main') {
+      if (!pmxAnim.main) { pmxAnim.mode = 'none'; return; }
+      pmxAnim.main.update(dt);
+      if (!pmxAnim.main.playing) {
+        pmxBeginEndTransition();
+        // ★ 切换帧必须把「起点姿势」写回去（w=0）：
+        //   pmxBeginEndTransition 里的 loop.play()/seek() 已经把循环姿势写进模型，
+        //   不还原的话这一帧就直接从结束姿势跳到循环姿势 —— 正是用户说的「啪一下」。
+        if (pmxAnim.mode === 'fadeIn') { pmxBlendFromSnapshot(a, 0); }
+        else if (pmxAnim.mode === 'fadeOut') { pmxBlendToBind(a, 0); }
+      }
+      return;
+    }
+    if (pmxAnim.mode === 'fadeIn') {
+      pmxAnim.fadeT += dt;
+      if (pmxAnim.loop) { pmxAnim.loop.update(dt); }
+      var w = pmxEase(pmxAnim.fadeT / pmxAnim.fadeDur);
+      if (w >= 1) {
+        pmxAnim.mode = 'loop';
+        return;
+      }
+      pmxBlendFromSnapshot(a, w);
+      return;
+    }
+    if (pmxAnim.mode === 'fadeOut') {
+      pmxAnim.fadeT += dt;
+      var wo = pmxEase(pmxAnim.fadeT / pmxAnim.fadeDur);
+      if (wo >= 1) {
+        pmxAnim.mode = 'idle';
+        try {
+          a.resetBones();
+          a.clearMorphs();
+        } catch (e) { /* 忽略 */ }
+        return;
+      }
+      pmxBlendToBind(a, wo);
+      return;
+    }
+    if (pmxAnim.mode === 'loop') {
+      if (pmxAnim.loop) { pmxAnim.loop.update(dt); }
+    }
+  }
+
+  /** 显式停止动作：走 0.35s 淡出（不是 resetBones 硬切） */
+  function pmxAnimStop() {
+    if (pmxAnim.mode === 'none' || pmxAnim.mode === 'idle') {
+      pmxAnim.mode = 'idle';
+      return;
+    }
+    var a = pmxAdapter;
+    if (!a) { pmxAnim.mode = 'idle'; return; }
+    pmxSnapshotFrom(a);
+    pmxAnim.fadeT = 0;
+    pmxAnim.mode = 'fadeOut';
+  }
+
+  // ---- 气泡（占位实现，行为对齐旧 app.js 的 showBubble） ----
+
+  var bubbleTimer = 0;
+  function showBubble(text, sub, accum) {
+    var main = text ? String(text) : '';
+    if (accum && bubbleText.getAttribute('data-main')) {
+      // 流式累加：在已有内容后追加，用全角空格分隔（和旧页面一致）
+      main = bubbleText.getAttribute('data-main') + '　' + main;
+    }
+    if (!main && !sub) { return; }
+    bubbleText.setAttribute('data-main', main);
+    bubbleText.textContent = '';
+    var d1 = document.createElement('div');
+    d1.className = 'bubble-main';
+    d1.textContent = main;
+    bubbleText.appendChild(d1);
+    if (sub) {
+      var d2 = document.createElement('div');
+      d2.className = 'bubble-sub';
+      d2.textContent = String(sub);
+      bubbleText.appendChild(d2);
+    }
+    // AI 生成内容标识（上架合规，2026-12-17 从 1.0 商店版恢复）。
+    // 依据《人工智能生成合成内容标识办法》：AI 生成内容需做**显式标识**，端侧生成同样适用。
+    // 所有气泡入口（本地 LLM / 主动问候 / 记忆 / 云端回复 / 流式累积 sayAccum）最终都走 showBubble。
+    var aiTag = document.createElement('div');
+    aiTag.className = 'bubble-ai';
+    aiTag.textContent = 'AI 生成';
+    aiTag.style.cssText =
+      'margin-top:4px;font-size:10px;line-height:1.2;opacity:.45;letter-spacing:.5px;';
+    bubbleText.appendChild(aiTag);
+    bubbleEl.classList.remove('hidden');
+    if (bubbleTimer) { clearTimeout(bubbleTimer); }
+    bubbleTimer = setTimeout(function () {
+      bubbleEl.classList.add('hidden');
+      bubbleText.removeAttribute('data-main');
+      bubbleTimer = 0;
+    }, 4200);
+  }
+
+  /*
+   * 真机渲染统计上报（真机上看不到 console，这是唯一可回读的通道）。
+   *
+   *   - `ZiYanHost.maskReport()` 任何时候都能取一份当前统计（ArkTS 侧 / 排障脚本直接读）；
+   *   - 想在**屏幕上**看到那行字（`mode= webgl dpr= mask= fps= draw= runs= pass= pms=`），
+   *     给页面加 `?diag=1`（真机装好后可用 `EngineBridge` 注入，或临时改这里的默认值）。
+   *
+   * 为什么默认不显示：这是调试信息，正常使用不该出现在角色旁边。
+   */
+  var DIAG_ENABLED = false;
+  try {
+    if (new URLSearchParams(location.search).get('diag') === '1') { DIAG_ENABLED = true; }
+  } catch (e) { /* 非 http 协议：保持关闭 */ }
+  var diagFrames = 0;
+  var diagFrames0 = 0;
+  var diagT0 = 0;
+  function diagTick() {
+    diagFrames++;
+  }
+  /** 组装一行统计（不上屏；`maskReport()` 与我们自己的排障都走它） */
+  function diagLine() {
+    var st = renderer && renderer.stats ? renderer.stats : null;
+    var info = renderer && typeof renderer.getInfo === 'function' ? renderer.getInfo() : null;
+    var ms = Math.max(1, performance.now() - diagT0);
+    var fps = Math.round((diagFrames - diagFrames0) * 10000 / ms) / 10;
+    var dprUsed = adapter && adapter.dpr ? adapter.dpr : 0;
+    var line = 'mode=' + (frameStats.mode || '?')
+      + ' dpr=' + (Math.round(dprUsed * 100) / 100)
+      + ' mask=' + (info && info.maskMode ? info.maskMode : '?')
+      + ' fps=' + fps
+      + ' draw=' + (st ? st.drawCalls : '?')
+      + ' runs=' + (st ? st.maskRuns : '?');
+    if (st) {
+      line += ' pass=' + st.maskPasses
+        + ' reuse=' + st.maskPassReuse
+        + ' pms=' + (Math.round(st.maskPassMs * 100) / 100);
+    }
+    return line;
+  }
+  /** 供 ArkTS / 排障脚本调用的统计出口（返回对象，不依赖 console） */
+  function maskReport() {
+    try {
+      var st = renderer && renderer.stats ? { ...renderer.stats } : null;
+      var info = renderer && typeof renderer.getInfo === 'function' ? renderer.getInfo() : null;
+      return {
+        line: diagLine(),
+        maskMode: info ? info.maskMode : '?',
+        maskModeRequested: info ? info.maskModeRequested : '?',
+        dpr: adapter ? adapter.dpr : 0,
+        stats: st,
+      };
+    } catch (e) {
+      return { line: 'report-failed', error: String(e && e.message ? e.message : e) };
+    }
+  }
+  function diagReport(extra) {
+    if (!DIAG_ENABLED) { return; }
+    try {
+      var line = diagLine();
+      if (extra) { line += ' ' + extra; }
+      // 直接写 #loading（常驻 DOM、居中、字号大）：气泡会被 ArkTS 自己的提示顶掉，
+      // 设备上又连不了 devtools，这个元素是唯一稳定的可视回读位。
+      if (loadingEl) {
+        loadingEl.classList.remove('hidden');
+        loadingEl.textContent = line;
+      }
+    } catch (e) { /* 诊断失败不致命 */ }
+  }
+
+  // ---- 情绪 ----
+
+  function setMood(name) {
+    if (!bus) { return; }
+    var ok = ['angry', 'shy', 'happy', 'sad', 'neutral'];
+    var m = 'neutral';
+    for (var i = 0; i < ok.length; i++) {
+      if (ok[i] === name) { m = name; break; }
+    }
+    bus.set('mood', m);
+    moodUntil = (m === 'neutral') ? 0 : (performance.now() + 3000);
+  }
+
+  /**
+   * 宿主页语义情绪入口（2026-12-15）：vits.setEmotion / ZiYanHost.setEmotion / tap / bus.mood 都走这里。
+   *   - 名字归一化：规范 9 词 + 别名（shy→blush、joy/fun→happy、surprise→surprised、normal/none→neutral）；
+   *   - 权重 0..1（省略/非法 = 1）；w=0 等价于 neutral；
+   *   - 保持 3000ms 后由 tick 的 emotion.until 自动回 neutral（holdMs=0 → 不自动衰减）；
+   *   - 实际写模型：Live2D 与 PMX 的 adapter.setEmotion(name, weight, { holdSec })（引擎侧再按
+   *     smoothSec 平滑淡入/淡出；PMX 走多 morph 组合，2026-12-17）；
+   *   - 未加载 / 模型无对应 morph → adapter 返回 false（状态仍记录，不崩；3D 仍可用 setExpression）。
+   */
+  function normalizeEmotionHost(name) {
+    if (typeof name !== 'string') { return null; }
+    var k = name.trim().toLowerCase();
+    if (!k) { return null; }
+    if (Object.prototype.hasOwnProperty.call(EMOTION_ALIASES, k)) { k = EMOTION_ALIASES[k]; }
+    for (var i = 0; i < EMOTION_NAMES.length; i++) {
+      if (EMOTION_NAMES[i] === k) { return k; }
+    }
+    return null;
+  }
+
+  function applyEmotionToAdapter(name, weight, holdSec) {
+    if (!adapter || (backendKind !== 'live2d' && backendKind !== 'pmx') || typeof adapter.setEmotion !== 'function') { return false; }
+    try { return adapter.setEmotion(name, weight, { holdSec: holdSec }) !== false; } catch (e) { return false; }
+  }
+
+  function setEmotion(name, weight, holdMs) {
+    var m = normalizeEmotionHost(name);
+    if (!m) { return false; }
+    var w = (typeof weight === 'number' && isFinite(weight)) ? Math.max(0, Math.min(1, weight)) : 1;
+    if (m === 'neutral' || w <= 0) { m = 'neutral'; w = 1; }
+    var hold = (typeof holdMs === 'number' && isFinite(holdMs) && holdMs >= 0)
+      ? holdMs : (m === 'neutral' ? 0 : EMOTION_HOLD_MS);
+    emotion.name = m;
+    emotion.weight = w;
+    emotion.until = (m === 'neutral' || hold === 0) ? 0 : (performance.now() + hold);
+    // 显式情绪优先于「尚未被 tick 消费的旧 bus.mood」：记录当前 bus.mood 为已见，
+    // 这样初始参数同时给 mood + emotion 时不会在下一帧被 mood 映射覆盖。
+    try {
+      if (bus && typeof bus.snapshot === 'function') {
+        var busMood = bus.snapshot().mood;
+        if (typeof busMood === 'string') { lastBusMood = busMood; }
+      }
+    } catch (e) { /* 忽略 */ }
+    var ok = applyEmotionToAdapter(m, w, m === 'neutral' ? 0 : hold / 1000);
+    // neutral/清空永远算成功；其余返回适配器是否真的接受（PMX 无对应 morph 或未加载 → false，但宿主状态保留到衰减）
+    return ok || m === 'neutral';
+  }
+
+  /** 情绪状态快照（宿主状态 + 适配器当前权重/来源；排障与自动化测试用） */
+  function getEmotionHostInfo() {
+    var live = null;
+    try {
+      if (adapter && (backendKind === 'live2d' || backendKind === 'pmx') && typeof adapter.getEmotionInfo === 'function') {
+        live = adapter.getEmotionInfo();
+      }
+    } catch (e) { live = null; }
+    return {
+      name: emotion.name,
+      weight: emotion.weight,
+      until: emotion.until,
+      holdMs: EMOTION_HOLD_MS,
+      names: EMOTION_NAMES.slice(),
+      backend: backendKind,
+      adapter: live ? {
+        current: live.current,
+        weight: live.weight,
+        targetWeight: live.targetWeight,
+        holdRemainingSec: live.holdRemainingSec,
+        source: live.plan ? (live.plan.source || live.plan.name || 'morphs') : 'none',
+        morphs: live.plan && live.plan.entries ? live.plan.entries.length : 0
+      } : null
+    };
+  }
+
+  // ---- 手势：轻点 = 台词，长按 = LLM，单指拖动 = 平移，双指 = 缩放 ----
+  //
+  // ★ 语义**逐条对齐旧 app.js 的 installGestures()**（那是真机上验证过手感正确的实现）：
+  //   · pointers Map 记账：size=1 拖动、size=2 捏合（捏合时 drag 停用）；
+  //   · 拖动阈值 10px（|dx|>10 或 |dy|>10 才算拖，否则松手算「点」）；
+  //   · 平移量直接用屏幕像素（clientX 差值），1:1 跟手 —— 不换算模型单位；
+  //   · 捏合 scale = scale0 * (当前两指距离 / 起始距离)，钳位按后端（2D 0.4~4.0 / 3D 0.55~3.2），
+  //     位移跟着两指中点走（旧版行为：中点移动多少就平移多少）；
+  //   · 松手时「没拖、没长按、单指」才算轻点 → vitsHost.onTap(zone)。
+  // 所有手势只改 view（scale/offX/offY）→ applyFraming()：
+  //   2D 进适配器的 options.zoom/offset，**3D 进相机 pan/zoom**（applyPmxView），
+  //   绝不重建适配器/重载模型、也绝不移动 canvas 元素。
+  // 轻点：2D 播 TapHead/TapBody 动作；3D 走通用骨骼触碰（点头/身，0.4s 回弹）。
+
+  function zoneOf(clientY) {
+    var vp = viewport();
+    // 上半屏算「头」，其余算「身体」（与旧 app.js 的命中分区同义）
+    return (clientY < vp.h * 0.45) ? 'head' : 'body';
+  }
+
+  function installGestures() {
+    var pointers = new Map();
+    var drag = { active: false, moved: false, sx: 0, sy: 0, offX: 0, offY: 0 };
+    var pinch = { active: false, dist0: 1, scale0: 1, cx: 0, cy: 0, offX: 0, offY: 0 };
+    var longTimer = 0, longFired = false;
+
+    function pts() {
+      var arr = [];
+      pointers.forEach(function (v) { arr.push(v); });
+      return arr;
+    }
+    function dist(a, b) {
+      var dx = a.x - b.x, dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy) || 1;
+    }
+    function clearLong() {
+      if (longTimer) { clearTimeout(longTimer); longTimer = 0; }
+    }
+
+    canvas.addEventListener('pointerdown', function (e) {
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 1) {
+        drag.active = true;
+        drag.moved = false;
+        drag.sx = e.clientX; drag.sy = e.clientY;
+        drag.offX = view.offX; drag.offY = view.offY;
+
+        longFired = false;
+        clearLong();
+        var downY = e.clientY;
+        longTimer = setTimeout(function () {
+          longTimer = 0;
+          if (!drag.moved && !pinch.active) {   // 拖过/捏合过就不算长按
+            longFired = true;
+            callHost('onLongPress', zoneOf(downY));
+          }
+        }, LONG_PRESS_MS);
+        try { canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+        // 按下立即看向手指，反馈更直接
+        lookAtPosition(e.clientX, e.clientY);
+      } else if (pointers.size === 2) {
+        // 第二根手指按下 → 进入捏合，拖动停用（和旧版一致）
+        drag.active = false;
+        clearLong();
+        var p = pts();
+        pinch.active = true;
+        pinch.dist0 = dist(p[0], p[1]);
+        pinch.scale0 = view.scale;
+        pinch.cx = (p[0].x + p[1].x) / 2;
+        pinch.cy = (p[0].y + p[1].y) / 2;
+        pinch.offX = view.offX; pinch.offY = view.offY;
+      }
+    });
+
+    canvas.addEventListener('pointermove', function (e) {
+      // 未按下的移动 = 桌面悬停/触摸滑动（不在 pointers 记账里）：头/眼跟随，不参与拖动/长按
+      if (!pointers.has(e.pointerId)) {
+        lookAtPosition(e.clientX, e.clientY);
+        return;
+      }
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (pinch.active && pointers.size >= 2) {
+        var p = pts();
+        var d = dist(p[0], p[1]);
+        var cx = (p[0].x + p[1].x) / 2;
+        var cy = (p[0].y + p[1].y) / 2;
+        // 3D 用 0.55~3.2、2D 用旧版 0.4~4.0（同一套状态机，只差钳位）
+        var lim = viewScaleLimits();
+        view.scale = clampNumber(pinch.scale0 * (d / pinch.dist0), lim.lo, lim.hi, 1);
+        // 旧版：平移跟两指中点走（缩放中心就是中点，不做焦点补偿）；3D 另加平移上限
+        var off = clampPan(pinch.offX + (cx - pinch.cx), pinch.offY + (cy - pinch.cy));
+        view.offX = off.x;
+        view.offY = off.y;
+        applyFraming();
+        return;
+      }
+
+      if (drag.active && pointers.size === 1) {
+        var dx = e.clientX - drag.sx;
+        var dy = e.clientY - drag.sy;
+        // 10px 阈值：区分「拖」与「点」（手指微抖不算拖）
+        if (!drag.moved && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+          drag.moved = true;
+          clearLong();          // 一旦开始拖，取消长按
+        }
+        if (drag.moved) {
+          // ★ 屏幕像素 1:1 跟手：2D 进视图 offset，3D 进相机 pan（见 applyPmxView）
+          var off2 = clampPan(drag.offX + dx, drag.offY + dy);
+          view.offX = off2.x;
+          view.offY = off2.y;
+          applyFraming();
+        }
+      }
+      lookAtPosition(e.clientX, e.clientY);
+    });
+
+    function endPointer(e) {
+      var wasSingle = pointers.size === 1;
+      var wasDrag = drag.active;
+      var moved = drag.moved;
+      var pinching = pinch.active;
+      var dragDx = e.clientX - drag.sx;
+      var dragDy = e.clientY - drag.sy;
+      pointers.delete(e.pointerId);
+      clearLong();
+
+      // 轻点（没移动、没长按、不是捏合）才走台词库
+      if (wasSingle && wasDrag && !moved && !pinching && !longFired) {
+        var zone = zoneOf(e.clientY);
+        // PMX：没有 TapHead/TapBody 动作 → 走通用骨骼触碰（点头/身，0.4s 回弹）
+        if (backendKind === 'pmx') { pmxPoke(zone, 'tap'); }
+        else { playTapMotion(zone); }   // 旧 app.js: model.motion('Tap' + (head?Head:Body))
+        callHost('onTap', zone);
+      }
+      longFired = false;
+      if (pointers.size < 2) { pinch.active = false; }
+      if (pointers.size === 0) { drag.active = false; drag.moved = false; }
+      else if (pointers.size === 1) {
+        // 双指变单指 → 接续拖动（旧版行为）
+        var p = pts()[0];
+        drag.active = true; drag.moved = true;
+        drag.sx = p.x; drag.sy = p.y;
+        drag.offX = view.offX; drag.offY = view.offY;
+      }
+      // 抬手：全部手指离开 → 视线/指针平滑回中；还有手指 → 继续跟随剩下那根
+      if (pointers.size === 0) {
+        clearLookAt();
+      } else {
+        var remain = pts();
+        if (remain.length > 0) { lookAtPosition(remain[0].x, remain[0].y); }
+      }
+      // 真机取证：拖动/捏合收尾各打一行相机状态到 diag.log
+      if (backendKind === 'pmx') {
+        if (moved && !pinching) { pmxGestureDiag('drag', dragDx, dragDy); }
+        else if (pinching) { pmxGestureDiag('pinch', 0, 0); }
+      }
+    }
+    canvas.addEventListener('pointerup', endPointer);
+    canvas.addEventListener('pointercancel', endPointer);
+    // 指针离开画布（且没有按住的手指）：同样回中（Live2DIdle 平滑回落，不等 lookUntil 1.2s）
+    canvas.addEventListener('pointerleave', function () {
+      if (pointers.size === 0) { clearLookAt(); }
+    });
+
+    // 桌面调试用：滚轮缩放（旧 app.js 同款系数；钳位按后端走）
+    canvas.addEventListener('wheel', function (e) {
+      if (!adapter) { return; }
+      var lim = viewScaleLimits();
+      view.scale = clampNumber(view.scale * (e.deltaY > 0 ? 0.93 : 1.08), lim.lo, lim.hi, 1);
+      applyFraming();
+      e.preventDefault();
+    }, { passive: false });
+  }
+
+  function lookAtPosition(x, y) {
+    if (!bus) { return; }
+    var vp = viewport();
+    var nx = Math.max(-1, Math.min(1, (x / vp.w) * 2 - 1));
+    var ny = Math.max(-1, Math.min(1, (y / vp.h) * 2 - 1));
+    // 参数总线 lookX/lookY（±0.8）：驱动任意后端的参数映射（Live2D 头/眼/身体角度）
+    bus.set('lookX', nx * 0.8);
+    bus.set('lookY', ny * 0.8);
+    lookUntil = performance.now() + 1200;
+    // Live2D 指针 lookAt（Live2DIdle 内部平滑：attack 0.22s / release 0.9s；
+    // 与 lookX/lookY 总线独立叠加，抬手/离开由 clearLookAt → clearIdlePointer 平滑回中）
+    if (backendKind === 'live2d' && adapter && typeof adapter.setIdlePointer === 'function') {
+      try { adapter.setIdlePointer(nx, ny); } catch (e) { /* 指针失败不影响参数总线 */ }
+    }
+  }
+
+  /** 视线回中：清参数总线 lookX/lookY + Live2D 指针（平滑回落），并取消 lookUntil 定时 */
+  function clearLookAt() {
+    if (bus) {
+      bus.set('lookX', 0);
+      bus.set('lookY', 0);
+    }
+    lookUntil = 0;
+    if (backendKind === 'live2d' && adapter && typeof adapter.clearIdlePointer === 'function') {
+      try { adapter.clearIdlePointer(); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  // ---- 尺寸监听 ----
+
+  function installResize() {
+    window.addEventListener('resize', layout);
+    window.addEventListener('orientationchange', function () { setTimeout(layout, 120); });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', layout);
+    }
+    if (window.ResizeObserver) {
+      try { new ResizeObserver(function () { layout(); }).observe(document.documentElement); } catch (e) { /* 忽略 */ }
+    }
+    // ArkWeb 上 resize 偶发不触发（旧 app.js 同样用轮询兜底）
+    setInterval(layout, 1500);
+  }
+
+  // ---- 入口 ----
+
+  /* ────────────────────────── WebGL 上下文丢失 / 恢复 ──────────────────────────
+   *
+   * 为什么必须监听：上下文丢失后 canvas 会一直黑着；`renderer.isContextLost()` 会让每帧跳过提交，
+   * 而旧 renderer 实例的 `_lost` 是永久的 —— 不重建渲染器就只能「重启 App 才恢复」。
+   * 现在：lost 时 `preventDefault()`（浏览器才会尝试恢复），restored 时重建渲染器并重放最近一次
+   * 成功加载的模型。配合 releaseRendererModel() 的切卡资源回收，正常情况下上下文不会再被顶爆；
+   * 万一被系统回收（后台/显存紧张），也能自动恢复而不是留一块黑板。
+   */
+  function installContextHandlers() {
+    if (!canvas || typeof canvas.addEventListener !== 'function') { return; }
+    canvas.addEventListener('webglcontextlost', function (ev) {
+      if (ev && typeof ev.preventDefault === 'function') { ev.preventDefault(); }
+      ctxLostAt = performance.now();
+      hostDiagAs('ctx', 'lost', 'backend=' + backendKind + ' loading=' + (loading ? 1 : 0)
+        + ' last=' + (lastModel ? lastModel.kind : 'none') + ' ' + rendererBrief());
+    }, false);
+    canvas.addEventListener('webglcontextrestored', function () {
+      hostDiagAs('ctx', 'restored', 'afterMs=' + Math.round(performance.now() - ctxLostAt));
+      recoverAfterContextRestore();
+    }, false);
+  }
+
+  /**
+   * 上下文恢复后重初始化：丢弃旧渲染器/适配器 → 重建渲染器 → 重放 lastModel。
+   * 只在已经挂载（booted）后有效；挂载过程中的丢失由 doMount 的 catch → fatal → 回退旧页面处理。
+   */
+  function recoverAfterContextRestore() {
+    if (ctxRecovering) { return; }
+    if (!booted || !Z) {
+      hostDiagAs('ctx', 'recover-skip', 'booted=' + (booted ? 1 : 0) + ' hasEngine=' + (Z ? 1 : 0));
+      return;
+    }
+    ctxRecovering = true;
+    try {
+      // 1) 旧上下文里的 GL 对象全部失效：丢掉旧适配器与渲染器，别继续用失效句柄
+      var oldAdapter = adapter;
+      adapter = null;
+      pmxAdapter = null;
+      try { pmxAnimDetach(); } catch (e) { /* 忽略 */ }
+      if (oldAdapter && typeof oldAdapter.dispose === 'function') {
+        try { Promise.resolve(oldAdapter.dispose()).catch(function () { /* 忽略 */ }); } catch (e) { /* 忽略 */ }
+      }
+      var oldRenderer = renderer;
+      renderer = null;
+      if (oldRenderer && typeof oldRenderer.dispose === 'function') {
+        try { oldRenderer.dispose(); } catch (e) { /* 忽略 */ }
+      }
+      // 2) 重建渲染器：canvas.getContext 拿回的是恢复后的同一个上下文，新实例从干净状态开始
+      var vp = viewport();
+      try { renderer = Z.createRenderer({ canvas: canvas, prefer: 'webgl2', depth: true }); } catch (e) { renderer = null; }
+      if (renderer) {
+        renderer.resize(vp.w, vp.h, vp.dpr);
+        frameStats.mode = 'webgl';
+      } else {
+        frameStats.mode = 'canvas2d';
+      }
+      // 3) 作废在途加载 + 清掉失败锁（否则 tick 会被 fatalHit 永远拦住，loading 闸门也可能卡死）
+      loading = false;
+      pendingLoad = null;
+      pendingPmx = null;
+      loadGen++;
+      fatalHit = false;
+      failOnce = false;
+      frameErrors = 0;
+      ZiYanHost.error = null;
+      loadingEl.classList.add('hidden');
+      // 4) 重放最近一次成功加载的模型（Live2D 数据在 cfg.model3Path，PMX 数据在 __ZIYAN_PMX_DATA）
+      var last = lastModel;
+      hostDiagAs('ctx', 'recover', 'renderer=' + (renderer ? 'ok' : 'null')
+        + ' last=' + (last ? last.kind : 'none'));
+      if (last && last.kind === 'pmx' && window.__ZIYAN_PMX_DATA && window.__ZIYAN_PMX_DATA.pmx) {
+        requestLoadPmx(last.cfg);
+      } else if (last && last.kind === 'live2d' && last.cfg && last.cfg.model3Path) {
+        requestLoad(last.cfg);
+      }
+    } catch (e) {
+      hostDiagAs('ctx', 'recover-fail', shorten(e && e.message ? e.message : e));
+      fatal('ctx-recover', e);
+    } finally {
+      ctxRecovering = false;
+    }
+  }
+
+  function boot() {
+    try {
+      installGestures();
+      installResize();
+      installContextHandlers();
+    } catch (e) { /* 手势/尺寸装配失败不阻塞渲染 */ }
+
+    if (!Z) {
+      // bundle 缺失：不白屏，显示占位并让 ArkTS 回退旧页面
+      fatal('bundle-missing', new Error('engine.bundle.js 未找到或未执行（window.ZiYanEngine 不存在）'));
+      return;
+    }
+    doMount({}).catch(function () {
+      // doMount 内部已经 fatal 过了
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>

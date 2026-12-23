@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live2D · WebGL 对比测试</title>
+<style>
+ html,body{margin:0;background:#0b0d11;color:#dfe3ea;font:13px/1.5 -apple-system,system-ui,sans-serif}
+ #wrap{display:flex;height:100vh}
+ #cv{flex:1;display:block;background:#0b0d11;min-width:0}
+ #hud{width:330px;padding:10px 12px;white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace;font-size:12px;border-left:1px solid #1d2230;overflow:auto}
+ .k{color:#8b93a3} .ok{color:#5FD3A0} .warn{color:#E8C26A} .bad{color:#FF7B72}
+</style></head><body>
+<div id="wrap"><canvas id="cv"></canvas><div id="hud">加载中…</div></div>
+<script type="module">
+import { ParameterBus } from '../src/core/parameter-bus.js';
+import { Live2DAdapter, DEFAULT_CORE_PATH, DEFAULT_MODEL_PATH } from '../src/adapters/live2d.js';
+import { createRenderer } from '../src/render/webgl.js';
+
+const $ = (id) => document.getElementById(id);
+const qp = new URLSearchParams(location.search);
+const q = (n, d) => { const v = qp.get(n); return v === null || v === '' ? d : v; };
+
+const mode = q('mode', 'gpu');            // gpu | 2d
+const corePath = q('core', DEFAULT_CORE_PATH);
+const model3Path = q('model', DEFAULT_MODEL_PATH);
+const canvas = $('cv');
+const out = [];
+function line(s){ out.push(s); $('hud').textContent = out.join('\n'); }
+
+const bus = new ParameterBus();
+const adapter = new Live2DAdapter({ zoom: 1 });
+
+let renderer = null;
+if (mode === 'gpu') {
+  renderer = createRenderer({ canvas, prefer: 'webgl2' });
+  if (!renderer) line('<span class="bad">✗ WebGL 不可用，无法对比</span>');
+}
+
+try {
+  await adapter.init({ canvas, width: canvas.clientWidth, height: canvas.clientHeight,
+                       dpr: Math.min(window.devicePixelRatio || 1, 2), allowNo2d: !!renderer });
+  await adapter.load({ corePath, model3Path });
+  adapter.configurePerf({ dprMax: 2, idleFps: 60, skipUnchanged: false, cull: true, profile: true });
+} catch (e) {
+  line('<span class="bad">✗ 初始化失败: ' + (e && e.message ? e.message : e) + '</span>');
+  throw e;
+}
+
+// —— 头部信息 ——
+line('模式: ' + (renderer ? 'WebGL（GPU 批处理）' : 'Canvas2D（CPU 逐三角）'));
+if (renderer) {
+  const gl = renderer.gl || null;
+  try {
+    const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+    if (dbg) line('GPU: ' + gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL));
+    else if (gl) line('GPU: ' + gl.getParameter(gl.RENDERER));
+    line('WebGL: ' + (gl ? gl.getParameter(gl.VERSION) : '?'));
+  } catch (_) {}
+}
+line('drawable: ' + adapter.drawableCount);
+line('');
+
+// —— 测量 ——
+let frames = 0, t0 = 0, last = 0, sum = 0, best = 0, worst = 0;
+const WARM = 600, MEASURE = 3000;
+
+function loop(ts) {
+  if (!t0) { t0 = ts; last = ts; }
+  const dt = ts - last; last = ts;
+
+  // 参数驱动（口型做正弦，验证不是静态画面）
+  const phase = ts / 700;
+  bus.set('mouthOpen', 0.5 + 0.5 * Math.sin(phase));
+  bus.set('eyeBlink', 1);
+  const params = bus.snapshot();
+
+  adapter.update(dt, params);
+  if (renderer) adapter.submitMesh(renderer);
+  else adapter.render();
+
+  const el = ts - t0;
+  if (el > WARM) {
+    if (el <= WARM + MEASURE) { frames++; sum += dt; if (!best || dt < best) best = dt; if (dt > worst) worst = dt; }
+    else if (!window.__done) {
+      window.__done = true;
+      const avg = sum / frames;
+      const rs = renderer ? renderer.stats : null;
+      line('<span class="ok">── 3 秒测量（口型正弦驱动）──</span>');
+      line('帧数: ' + frames + '  平均: ' + avg.toFixed(2) + 'ms');
+      line('<span class="ok">FPS ≈ ' + (1000 / avg).toFixed(1) + '</span>');
+      line('最好 ' + best.toFixed(2) + ' / 最差 ' + worst.toFixed(2) + 'ms');
+      if (rs) {
+        line('');
+        line('drawCalls: ' + rs.drawCalls);
+        line('triangles: ' + rs.triangles);
+        line('positionUploads: ' + rs.positionUploads);
+        line('textureUploads: ' + rs.textureUploads + '  textureBytes: ' + (rs.textureBytes||0));
+        line('renderer.frameCostMs: ' + (rs.frameCostMs||0).toFixed(2));
+      }
+      const pf = adapter.profile || adapter.getProfile && adapter.getProfile();
+      if (pf) {
+        line('');
+        line('coreUpdate: ' + (pf.coreUpdateMs||0).toFixed(3) + 'ms');
+        line('readVerts : ' + (pf.readVertsMs||0).toFixed(3) + 'ms');
+        line('submit    : ' + (pf.submitMs||0).toFixed(3) + 'ms');
+        line('total     : ' + (pf.totalMs||0).toFixed(3) + 'ms');
+      }
+      line('');
+      line('提示：?mode=2d 可切 Canvas2D 对比');
+    }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script></body></html>

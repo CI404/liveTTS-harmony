@@ -1,0 +1,14 @@
+﻿{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "Please describe the basic information.",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "hllama": "^0.0.2",
+    "libllama_ohos.so": "file:./src/main/cpp/types/libllama_ohos",
+    "libnpuprobe.so": "file:./src/main/cpp/types/npuprobe"
+  }
+}
+

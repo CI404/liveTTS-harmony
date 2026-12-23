@@ -1,0 +1,95 @@
+# ── 签名凭据与密钥（永不提交）───────────────────────────────
+credentials/
+*.p12
+*.p7b
+*.cer
+*.csr
+*.pem
+*.key
+*.jks
+*密码*
+*password*.txt
+.env
+.env.*
+
+# ── 模型 / 角色卡 / 权重 / 音频（不随仓库）──────────────────
+*.gguf
+*.lcard
+*.lcard.zip
+*.ms
+*.pth
+*.onnx
+*.safetensors
+*.wav
+*.mp3
+*.flac
+*.so
+*.har
+*.hap
+*.app
+
+# ── Live2D 专有运行时（用户自备，不进仓）────────────────────
+live2dcubismcore*.js
+live2dcubismcore*.wasm
+cubism4.min.js
+
+# ── 构建产物 / IDE ───────────────────────────────────────────
+dist/
+build/
+entry/build/
+entry/.cxx/
+.cxx/
+.hvigor/
+.idea/
+.gradle/
+oh_modules/
+entry/oh_modules/
+**/oh_modules/
+*.log
+*.tmp
+*.bak
+*.bak-*
+build-profile.json5.bak-*
+
+# ── 私有测试夹具 / 缓存在本地的目录 ─────────────────────────
+engine/assets/
+engine/_fixtures/
+engine/_scratch/
+engine/_research/
+engine/_evidence/
+_fixtures/
+_tools/g2p/_cache/
+_tools/g2p/_out/
+
+# ── 开发期私有数据 / 本地工作目录（防御性忽略）──────────────
+_scratch/
+_evidence/
+_cards/
+_archive/
+_deliver/
+_deliver_*/
+_device_backup/
+_downloads/
+_newbie_test/
+_release/
+_release_*/
+_release*/
+_shots/
+models/
+vits/
+converter/
+tools/
+cardstudio/
+打包卡片/
+成品角色卡/
+GPT so VITS转换VITS/
+comfyui-output/
+210/
+安卓版密码/
+phoneSettingConfig_Phone.json
+profile.json
+
+# ── 系统文件 ─────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
