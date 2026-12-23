@@ -43,7 +43,7 @@ LiveTTS 让角色在手机上离线完成「对话 → 语音 → 口型/表情/
 │  ├─ module.json5           上架版清单（无 INTERNET）
 │  └─ module.cloud.json5     cloud 版清单（多 INTERNET）
 ├─ engine/                   自研角色渲染引擎：src/ test/ docs/ _tools/
-├─ docs/                     角色卡格式、G2P、渲染器、PMX、云端能力、构建形态等文档
+├─ docs/                     面向贡献者的必要文档：角色卡格式、构建形态（内部设计/工作文档不随仓库分发）
 ├─ _tools/                   构建/签名脚本、G2P 词典构建工具
 ├─ hvigor/、hvigorfile.ts、build-profile.json5、oh-package*.json5
 └─ README.md、LICENSE、THIRD_PARTY_NOTICES.md
@@ -104,7 +104,7 @@ CardStudio（[仓库](https://github.com/CI404/liveTTS-cardstudio)，[v2.3.0](ht
 
 ## 文档与许可
 
-- 文档索引：[`docs/README.md`](docs/README.md)；引擎文档：[`engine/docs/README.md`](engine/docs/README.md)。
+- 文档索引：[`docs/README.md`](docs/README.md)；引擎文档：[`engine/docs/README.md`](engine/docs/README.md)。更多开发期内部设计、QA/RCA 与交接文档不随公开仓库分发。
 - 许可以 [Apache-2.0](LICENSE) 为主；第三方组件、G2P 数据许可与 **Live2D Core 专有条款**见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
   （PixiJS、llama.cpp/ggml、hllama：MIT；Open JTalk/NAIST-jdic/UniDic、jpreprocess：BSD 风格；pyopenjtalk-plus、pypinyin、jieba：MIT）。
 - 隐私：`local` 形态不声明网络权限；`cloud` 的联网功能默认关闭、按项征得同意。应用内《隐私政策》《用户协议》随包分发，

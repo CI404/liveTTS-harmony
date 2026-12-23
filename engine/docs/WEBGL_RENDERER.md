@@ -715,7 +715,7 @@ cd engine
 
 当前结果：**mock + 真实 GL 共 326 条断言全绿**。截图：
 
-![WebGL2 真实渲染验证](../assets/webgl-proof.png)
+（验证截图 `assets/webgl-proof.png` 由开发机的测试页生成，不随公开仓库分发。）
 
 截图里的图案：
 
@@ -758,7 +758,7 @@ mock 只能证明「调了哪些 GL 函数」，**不能**证明模板缓冲里�
 所以 `test/webgl-mask-browser.html` 用真 GPU（或 SwiftShader）画一组已知图案，截图后由 node
 解码 PNG 逐像素断言（`assets/stencil-proof.png`）：
 
-![WebGL 模板遮罩 + 混合模式真实验证](../assets/stencil-proof.png)
+（验证截图 `assets/stencil-proof.png` 由开发机的测试页生成，不随公开仓库分发。）
 
 | 区域 | 内容 | 像素断言 |
 |---|---|---|

@@ -1,6 +1,6 @@
 # `.lcard` 角色卡格式规范（v3）
 
-> **开源整理说明**：本文是开发期设计/实现记录的整理版，保留供参考；文中提到的 `verify-all-app.ps1`、`verify-build-flavor.ps1`、`DEVICE_QA_*` 等为开发期内部 QA / 证据，不随本仓库提供。`<local-workdir>`、`<private-cards>` 表示开发机本地目录或未分发的私有测试资产；当前可执行入口以仓库根 README 与 `_tools/` 为准。
+> **开源整理说明**：本文是开发期设计/实现记录的整理版，保留供参考；文中提到的 `verify-all-app.ps1`、`verify-build-flavor.ps1`、`DEVICE_QA_*` 等为开发期内部 QA / 证据，`PACKER_HANDOFF.md`、`CARDSTUDIO_HANDOFF_2.3.md`、`G2P_DICT.md` 等为开发期内部文档，均不随本仓库提供。`<local-workdir>`、`<private-cards>` 表示开发机本地目录或未分发的私有测试资产；当前可执行入口以仓库根 README、`_tools/` 与源码为准。
 
 > 目标：PC 端把「**外观 + 声音 + 性格 + 台词库**」打包成一个**专属格式文件**，
 > 用户传到手机后，App 一键导入即可用。
@@ -33,9 +33,9 @@
 | 卡内 Live2D | `avatar.type = "live2d"` 允许 | **禁止**：`contents.anim.type === "live2d"`（以及 v3 的 `avatar.type="live2d"` / 旧 `live2d` 块）一律拒绝，提示「Live2D 模型请单独导入到 live2d/ 目录」 | 防止模型被误打进卡、商店包夹带第三方模型 |
 | 匹配线索 | 无 | 新增可选 `contents.live2dHint`（`names` / `motionGroups` / `paramSig` / `textureCount` / `preferredModelId`，仅元信息） | App / 打包器按线索找用户模型库里的候选 |
 | 3D 外观 | `anim.type` 只实现 `pmx` | 协议允许 `pmx` / `gltf` / `image`；运行时仍只实现 `pmx`，其余明确报「暂不支持该 3D 外观类型」 | 3D 扩展预留 |
-| PMX 烘焙 | 无 | v3 卡可带 `anim.rig/expressions/materials/idleBaked` + 卡根 `report.json`：App 读入并随 PMX 加载注入宿主页；引擎优先用烘焙（语义骨 / 表情组 / 待机关键帧 / 诊断），`materials.json.hidePatterns` 默认不自动应用；没有烘焙文件回退运行时推断 | `PACKER_HANDOFF.md` §3–§6 / §13；`CARDSTUDIO_HANDOFF_2.3.md` §5 |
+| PMX 烘焙 | 无 | v3 卡可带 `anim.rig/expressions/materials/idleBaked` + 卡根 `report.json`：App 读入并随 PMX 加载注入宿主页；引擎优先用烘焙（语义骨 / 表情组 / 待机关键帧 / 诊断），`materials.json.hidePatterns` 默认不自动应用；没有烘焙文件回退运行时推断 | 字段定义与实现在本文件及 App/引擎源码（内部打包契约不随公开仓库分发） |
 | 绑定表 | 无 | `files/cards/index.json` 的 `avatarBinding`（用户选择优先）；合并 `live2d/bindings.json` | §12：打包器负责匹配，App 只存绑定 + 用户确认/手选 |
-| 资源目录 | `cards/`、`models/`、`mods/` | 首次安装/授权资源目录时一次性创建 `cards/ live2d/ models/ mods/` + `README.txt`（缺失自动补建；2026-12-19 起**无 `live2dcore/`**，Core 只放 `mods/`） | `PACKER_HANDOFF.md §12.7` |
+| 资源目录 | `cards/`、`models/`、`mods/` | 首次安装/授权资源目录时一次性创建 `cards/ live2d/ models/ mods/` + `README.txt`（缺失自动补建；2026-12-19 起**无 `live2dcore/`**，Core 只放 `mods/`） | `CardManager.ets` 的 `ResourceDir.ensureLayout()` |
 | `version` | `2` | `3` | 语义/结构变化，按约定 bump |
 
 **v3 兼容承诺**：v1 / v2 卡继续可导入；**v2 内嵌 live2d 的卡保留兼容加载**（不强制迁移、不崩）；
@@ -233,7 +233,7 @@ myrole.lcard          （zip，无压缩或 store 模式均可）
 - **语音占位/坏文件**：`zh_voice_test_v3` 的 `.ms` 是 1024 字节全零占位——`VitsEngine.modelBytesUnusable` 在送 MindSpore Lite 前拦截，
   `CardSession`/`Index` 按「文字卡」降级（engine/g2p=null、cardLang 保留、人设/外观照常），气泡按文本时长兜底 `hidden by=timeout`，不崩。
 - **运行时**：G2P 按卡片语言路由；LLM 输出槽位守卫（ja 卡左槽必须含假名、右槽中文；zh 卡左槽必须中文且无假名）不合规
-  不送 TTS，重试一次后仍不合规用本地模板回复。详见 `docs/G2P_DICT.md` §6。
+  不送 TTS，重试一次后仍不合规用本地模板回复。实现见 `entry/src/main/ets/services/G2P.ets` 与 `_tools/g2p/README.md`。
 
 - 轻点：`tap_head` / `tap_body`（按部位），再退回 `hello/wait/good` 或 `ready/thanks/bye`，最后卡内任意一句；
 - 长按（摸头/摸身）：**默认走 LLM 生成贴人设的临场反应**（台词库不参与正常路径）；
@@ -343,7 +343,7 @@ manifest.contents.anim：rig / expressions / materials / idleBaked（+ 显式 ex
 - 安装时原样透传进运行时 `card.json.live2dHint`，`CardInfo.live2dHint` 读回（`CardInfo.hasLive2dHint()`）。
 - hint 只描述「长什么样」，**不包含任何模型文件路径**；模型由用户放在 `live2d/<modelId>/`。
 
-匹配优先级（`PACKER_HANDOFF.md §12.4`，App 侧简化实现，见 §4.6）：
+匹配优先级（内部打包契约，不随公开仓库分发；App 侧简化实现见 §4.6）：
 
 ```
 显式（forCard.txt == 卡 id / 目录名 == 卡 id）    high  score 100

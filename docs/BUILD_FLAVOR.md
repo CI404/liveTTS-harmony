@@ -35,9 +35,9 @@ LiveTTS 只有一个应用：同一个包名 `com.livetts.app`、同一个版本
 5. `cloud` 构建要求 `rawfile/web/lib/` 下已有自备的 `cubism4.min.js` 和 `live2dcubismcore.r5.min.js`，并会把它们打进 HAP。
    `live2dcubismcore.min.js` 是旧页面的兼容名，存在则一并打包。
 
-联网能力只在用户主动选择「联网模式」并同意对应隐私说明后启用；详细数据流见
-[`CLOUD_LLM.md`](CLOUD_LLM.md) 与 [`CLOUD_TOOLS.md`](CLOUD_TOOLS.md)。应用内《隐私政策》《用户协议》在 cloud 构建下会追加
-「联网版补充说明」；`local` 构建只显示本地版正文。
+联网能力只在用户主动选择「联网模式」并同意对应隐私说明后启用；实现见
+`entry/src/main/ets/services/CloudLlmEngine.ets` 与 `CloudTools.ets`（开发期设计笔记不随公开仓库分发）。
+应用内《隐私政策》《用户协议》在 cloud 构建下会追加「联网版补充说明」；`local` 构建只显示本地版正文。
 
 ## 2. 构建
 

@@ -9,7 +9,7 @@
 | 许可原文 | `entry/src/main/resources/rawfile/g2p/licenses/` | 5 份（NAIST-jdic / UniDic / Open JTalk、jpreprocess、pyopenjtalk-plus、pypinyin、jieba） |
 
 > HAP 内 `rawfile/**` 的压缩类型是 STORED（不压缩）；两份词典约 2.84 MB，会原样计入安装包体积。
-> 端侧读取规则与覆盖率说明见 [`docs/G2P_DICT.md`](../../docs/G2P_DICT.md)。
+> 端侧读取规则见 `entry/src/main/ets/services/G2P.ets`；开发期的覆盖率报告不随公开仓库分发。
 
 ## 目录
 
@@ -38,7 +38,7 @@ python -X utf8 _tools\g2p\build_zh_dict.py
 ```
 
 - 脚本按固定 URL + SHA256 下载数据到 `_cache/`（缺失时重取）；不要改用来源不明的词典数据。
-- 修改版本必须同步修改脚本中的版本号 / SHA256，并更新 [`docs/G2P_DICT.md`](../../docs/G2P_DICT.md) 与 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)。
+- 修改版本必须同步修改脚本中的版本号 / SHA256，并更新 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) 与内部设计文档（不随公开仓库分发）。
 - 需要 Node 的校验/构建命令见仓库根 README 与 [`docs/BUILD_FLAVOR.md`](../../docs/BUILD_FLAVOR.md)。
 
 ## 范围说明
