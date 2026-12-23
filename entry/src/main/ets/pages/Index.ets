@@ -1,3 +1,4 @@
+import { LipEnvelope } from '../services/audio/LipEnvelope';
 import { webview } from '@kit.ArkWeb';
 import { router } from '@kit.ArkUI';
 import { resourceManager } from '@kit.LocalizationKit';
@@ -1647,7 +1648,6 @@ class VitsHost {
     if (this.engine === null) {
       return;
     }
-    const env: number[] = this.computeEnvelope(pcm, sr);
     const ctrl: webview.WebviewController | null = this.controller;
     if (ctrl !== null) {
       if (this.engineOn) {
@@ -1669,19 +1669,16 @@ class VitsHost {
     // 现在每帧由网页自己按 performance.now() 取幅度，和播放完全解耦，
     // 顺带把「每秒 25 次跨进程调用」也省掉了。
     //
-    // 新引擎复用**同一份包络**（computeEnvelope 的结果），只是收件人换成
+    // 新引擎复用**同一份包络**，只是收件人换成
     // window.ZiYanHost；两条路的推法一致，所以口型观感可以对得上。
     if (ctrl !== null) {
-      const scaled: number[] = [];
-      for (let i = 0; i < env.length; i++) {
-        scaled.push(Math.round(env[i] * 0.85 * 100) / 100);
-      }
+      const scaled: number[] = LipEnvelope.fromPcm(pcm, sr);
       if (this.engineOn) {
-        EngineBridge.pushLipSync(ctrl, scaled, 20);
+        EngineBridge.pushLipSync(ctrl, scaled, LipEnvelope.FRAME_MS);
       } else {
         try {
           ctrl.runJavaScript(
-            `window.vits && window.vits.startLipSync(${JSON.stringify(scaled)}, 20)`);
+            `window.vits && window.vits.startLipSync(${JSON.stringify(scaled)}, ${LipEnvelope.FRAME_MS})`);
         } catch (e) { /* 忽略 */ }
       }
     }
@@ -1699,31 +1696,6 @@ class VitsHost {
         }
       }
     }
-  }
-
-  /** 算音频包络（每 20ms 一个 0..1 的幅度），用于口型 */
-  private computeEnvelope(pcm: Float32Array, sr: number): number[] {
-    const hop: number = Math.max(1, Math.floor(sr * 0.02));
-    const n: number = Math.floor(pcm.length / hop);
-    const env: number[] = [];
-    let max: number = 1e-6;
-    for (let i = 0; i < n; i++) {
-      let sum: number = 0;
-      const base: number = i * hop;
-      for (let j = 0; j < hop; j++) {
-        const v: number = pcm[base + j];
-        sum += v * v;
-      }
-      const r: number = Math.sqrt(sum / hop);
-      env.push(r);
-      if (r > max) {
-        max = r;
-      }
-    }
-    for (let k = 0; k < env.length; k++) {
-      env[k] = env[k] / max;
-    }
-    return env;
   }
 
   /** 从台词里猜情绪，驱动 Live2D 的眉毛/嘴型 */

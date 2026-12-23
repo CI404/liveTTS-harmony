@@ -1,3 +1,4 @@
+import { PlaybackPcm } from './audio/PlaybackPcm';
 import { mindSporeLite } from '@kit.MindSporeLiteKit';
 import { audio } from '@kit.AudioKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -652,25 +653,6 @@ export class VitsEngine {
     return path;
   }
 
-  /** 线性插值重采样 */
-  private static resample(src: Float32Array, from: number, to: number): Float32Array {
-    if (from === to || src.length === 0) {
-      return src;
-    }
-    const ratio: number = to / from;
-    const n: number = Math.floor(src.length * ratio);
-    const out = new Float32Array(n);
-    const last: number = src.length - 1;
-    for (let i = 0; i < n; i++) {
-      const pos: number = i / ratio;
-      const i0: number = Math.floor(pos);
-      const i1: number = i0 < last ? i0 + 1 : last;
-      const f: number = pos - i0;
-      out[i] = src[i0] * (1 - f) + src[i1] * f;
-    }
-    return out;
-  }
-
   private async flushRenderer(r: audio.AudioRenderer): Promise<void> {
     try {
       await r.flush();
@@ -709,18 +691,6 @@ export class VitsEngine {
              onComplete?: (interrupted: boolean) => void): Promise<void> {
     const myGen: number = this.playGen;
     const srcRate: number = this.meta === null ? 22050 : this.meta.sample_rate;
-    const pcm48: Float32Array = VitsEngine.resample(pcm, srcRate, 48000);
-    const n: number = pcm48.length;
-    const pcm16 = new Int16Array(n);
-    for (let i = 0; i < n; i++) {
-      let v: number = pcm48[i];
-      if (v > 1) {
-        v = 1;
-      } else if (v < -1) {
-        v = -1;
-      }
-      pcm16[i] = Math.round(v * 32767);
-    }
     const opts: audio.AudioRendererOptions = {
       streamInfo: {
         samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_48000,
@@ -753,21 +723,23 @@ export class VitsEngine {
         interrupted = true;
         return;
       }
+      const stream = new PlaybackPcm(pcm, srcRate);
+      let block: ArrayBuffer = stream.nextBlock();
       if (onAudioStart !== undefined) {
         onAudioStart();
       }
       const t0: number = Date.now();
-      const total: number = pcm16.length * 2;
-      const chunk: number = 8192;
-      let off: number = 0;
-      while (off < total) {
+      while (block.byteLength > 0) {
         if (myGen !== this.playGen) {
           interrupted = true;
           return;
         }
-        const end: number = Math.min(off + chunk, total);
-        await renderer.write(pcm16.buffer.slice(off, end));
-        off = end;
+        await renderer.write(block);
+        if (myGen !== this.playGen) {
+          interrupted = true;
+          return;
+        }
+        block = stream.nextBlock();
       }
       // write() 只是把数据塞进缓冲区，不代表播完。
       // 必须等"整段时长 + 余量"，否则函数提前返回 → busy 提前释放 →
@@ -775,7 +747,7 @@ export class VitsEngine {
       // 听感就是"上一句没说完就被打断"。
       // 现在从「开始写入」起算，扣除写循环本身阻塞掉的时间；
       // 完成事件（onComplete + Promise resolve）驱动气泡隐藏，不再由 Web 的固定 4.2s 计时器决定。
-      const durMs: number = (total / 2 / 48000) * 1000;
+      const durMs: number = stream.durationMs;
       const remain: number = Math.ceil(durMs) + 250 - (Date.now() - t0);
       if (remain > 0 && myGen === this.playGen) {
         await new Promise<void>((resolve: () => void) => {
