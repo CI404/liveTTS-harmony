@@ -6,8 +6,8 @@
 | [`CONTENT-POLICY.md`](CONTENT-POLICY.md) | 内容与运行时责任边界（不内置素材、不逆向 Live2D Core 等） |
 | [`LIVE2D_RUNTIME.md`](LIVE2D_RUNTIME.md) | Live2D 后端：Core 加载、参数映射、遮罩、待机、情绪 |
 | [`WEBGL_RENDERER.md`](WEBGL_RENDERER.md) | WebGL2 渲染器实现与验证方法 |
-| [`RENDERER_SPEC.md`](RENDERER_SPEC.md) | 渲染器规格/验收判据（完整版，同时置于仓库根 `docs/`） |
-| [`PMX_RUNTIME.md`](PMX_RUNTIME.md) | PMX/MMD 3D 后端：解析、蒙皮、物理、IK、表情、待机（完整版，同时置于仓库根 `docs/`） |
+| [`RENDERER_SPEC.md`](RENDERER_SPEC.md) | 渲染器规格/验收判据 |
+| [`PMX_RUNTIME.md`](PMX_RUNTIME.md) | PMX/MMD 3D 后端：解析、蒙皮、物理、IK、表情、待机 |
 | [`GLTF_RUNTIME.md`](GLTF_RUNTIME.md) | glTF / GLB 后端 |
 | [`GPU_BACKENDS.md`](GPU_BACKENDS.md) | GPU 适配与直连提交 |
 | [`INOCHI_FORMAT.md`](INOCHI_FORMAT.md) | Inochi2D INP1 容器格式笔记 |
