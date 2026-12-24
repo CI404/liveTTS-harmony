@@ -1,3 +1,4 @@
+import { FileTransfer } from './FileTransfer';
 import { fileIo } from '@kit.CoreFileKit';
 import { picker } from '@kit.CoreFileKit';
 import { fileShare } from '@kit.CoreFileKit';
@@ -699,8 +700,6 @@ export class ResourceDir {
       + '              缺失时 Live2D 外观显示提示，3D 与语音照常可用。\n';
     return text;
   }
-  /** 复制分块 4MB：2.4GB 的模型也不会撑爆内存 */
-  static readonly COPY_CHUNK: number = 4 * 1024 * 1024;
   /** 最近一次 listCards 的探测说明（给 UI/日志用） */
   static lastListDetail: string = '';
   /** 模型复制是否在进行（防重入：用户连点切换模型会同时写同一个 .part） */
@@ -906,38 +905,7 @@ export class ResourceDir {
   static async copyAsync(srcRef: string, dstPath: string,
     onProgress: ((done: number) => void) | null,
     cancelled: (() => boolean) | null): Promise<number> {
-    const src = fileIo.openSync(srcRef, fileIo.OpenMode.READ_ONLY);
-    let out: fileIo.File | null = null;
-    let total: number = 0;
-    try {
-      out = fileIo.openSync(dstPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-      const buf = new ArrayBuffer(ResourceDir.COPY_CHUNK);
-      while (true) {
-        if (cancelled !== null && cancelled()) {
-          return -1;
-        }
-        const n: number = await fileIo.read(src.fd, buf);
-        if (n <= 0) {
-          break;
-        }
-        await fileIo.write(out.fd, buf.slice(0, n));
-        total += n;
-        if (onProgress !== null) {
-          onProgress(total);
-        }
-      }
-      return total;
-    } finally {
-      try {
-        fileIo.closeSync(src);
-      } catch (e) { /* 忽略 */ }
-      if (out !== null) {
-        try {
-          fileIo.closeSync(out);
-        } catch (e) { /* 忽略 */ }
-      }
-    }
+    return FileTransfer.copy(srcRef, dstPath, onProgress, cancelled);
   }
 
   /** sha256（十六进制小写）；算不了返回空串（清单没写 sha256 时根本不调） */
@@ -2518,7 +2486,8 @@ export class CardManager {
    * @returns 一行结果，同时写 diag.log（格式固定，方便 `hdc shell cat` 对账）
    */
   async syncPublicCards(onProgress: ((s: string) => void) | null,
-    cancelled: (() => boolean) | null, rootOverride: string = ''): Promise<string> {
+    cancelled: (() => boolean) | null, rootOverride: string = '',
+    onInstalled: (() => void) | null = null): Promise<string> {
     // rootOverride：未持久化授权时，页面用「默认路径回退」解析出的真实路径（Environment/Download）
     // 直接传进来 —— 否则明明列得出卡、点导入却永远报「未设置资源目录」。
     const root: string = rootOverride.length > 0 ? rootOverride : this.rootUri;
@@ -2601,6 +2570,9 @@ export class CardManager {
         this.saveIndex();
       }
       copied++;
+      if (onInstalled !== null) {
+        onInstalled();
+      }
     }
     let failTail: string = '';
     if (failed > 0) {

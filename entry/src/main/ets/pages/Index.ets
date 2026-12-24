@@ -25,7 +25,8 @@ import { CloudTools, CloudToolChatResult } from '../services/CloudTools';
 import { CloudLlmEngine } from '../services/CloudLlmEngine';
 import { DevMode } from '../services/DevMode';
 import { Live2DCore, CorePick } from '../services/Live2DCore';
-import { SpeechInput } from '../services/SpeechInput';
+import { VoiceInputController } from '../services/VoiceInputController';
+import { PersonaImport } from '../services/PersonaImport';
 import { IntentRouter, Intent, RouteResult, jaHour, jaMinute, jaNum } from '../services/IntentRouter';
 import { AssistantExt, ExtResult } from '../services/AssistantExt';
 import { DebugInbox } from '../services/DebugInbox';
@@ -168,10 +169,10 @@ class Theme {
   static readonly textDim: string = AppColors.textDim;
   /** 悬浮在 Live2D 画面上的状态条底（90% 不透明，叠纯白画面也够对比度） */
   static readonly overlay: string = AppColors.overlay;
-  /** 圆形按钮直径 */
-  static readonly btn: number = 40;
+  /** 顶栏和输入栏的触控高度 */
+  static readonly btn: number = 44;
   /** 圆角 */
-  static readonly radius: number = 20;
+  static readonly radius: number = 22;
 }
 
 // ============================================================================
@@ -229,7 +230,7 @@ class VitsHost {
    * 失败/超时由引擎自动回落 `persona`（PersonaEngine）。
    */
   cloudLlm: CloudLlmEngine = new CloudLlmEngine();
-  speech: SpeechInput = new SpeechInput();
+  voiceInput: VoiceInputController = new VoiceInputController();
   cards: CardManager | null = null;
 
   lines: LineEntry[] = [];
@@ -535,46 +536,12 @@ class VitsHost {
     }
   }
 
-  /** 开始录音识别（再调一次 stopVoice 结束） */
-  async startVoice(): Promise<void> {
-    // 手动停止路径：开始录音前先停掉正在播的语音并清气泡（否则麦克风会收到角色自己的声音）
-    this.interruptSpeech('start-voice');
-    try {
-      const ok: boolean = await this.ensureMic();
-      if (!ok) {
-        this.report('需要麦克风权限才能语音输入');
-        return;
-      }
-      if (!this.speech.isReady()) {
-        this.report('语音识别初始化中…');
-        this.report(await this.speech.init());
-      }
-      this.report('请说话…（再点一次结束）');
-      await this.speech.start((t: string, final: boolean) => {
-        if (t.length > 0) {
-          this.report('识别中: ' + t);
-        }
-      });
-    } catch (e) {
-      const err = e as BusinessError;
-      this.report('语音输入失败: ' + err.message);
-    }
-  }
-
-  /** 结束录音并把识别结果送去对话 */
-  async stopVoice(): Promise<void> {
-    try {
-      const text: string = await this.speech.stop();
-      if (text.length === 0) {
-        this.report('（没听清）');
-        return;
-      }
-      this.report('听到「' + text + '」');
-      await this.chat(text);
-    } catch (e) {
-      const err = e as BusinessError;
-      this.report('识别失败: ' + err.message);
-    }
+  toggleVoice(): void {
+    this.voiceInput.toggle(() => {
+      this.interruptSpeech('start-voice');
+      return this.ensureMic();
+    }, (msg: string) => this.report(msg), (text: string) => this.chat(text))
+      .catch((e: Error) => this.report('语音输入失败: ' + e.message));
   }
 
   // ---- 对话 ----
@@ -1572,14 +1539,10 @@ class VitsHost {
         // 为什么要超时：异常音素序列（例如中文泄漏进 G2P）
         // 会让 MindSpore Lite 的 resize/推理卡死（实测过），
         // 这里主动放弃，不让整个 speakChain 被一个坏句子堵死。
-        const r: SynthResult = await Promise.race([
-          eng.synth(gr.ids, null, this.speakerId, 1.0, 0.667, null),
-          new Promise<SynthResult>((_: (v: SynthResult) => void, rej: (e: Error) => void) => {
-            setTimeout(() => {
-              rej(new Error('synth timeout'));
-            }, 8000);
-          })
-        ]);
+        const r: SynthResult = await eng.synthWithTimeout(gr.ids, this.speakerId, 8000);
+        if (epoch !== this.speechEpoch || this.pageHidden) {
+          return false;
+        }
         chunks.push(r.audio);
         totalT2d += r.t2dMs;
         totalM2w += r.m2wMs;
@@ -1598,7 +1561,7 @@ class VitsHost {
       this.report(`合成完 ${dur.toFixed(2)}s t2d=${totalT2d}ms m2w=${totalM2w}ms`);
       const npuOn: boolean = (AppStorage.get<boolean>('useNpu') ?? false) as boolean;
       this.logDiag(`synth-done dur=${dur.toFixed(2)}s t2d=${totalT2d}ms m2w=${totalM2w}ms backend=${npuOn ? 'npu' : 'cpu'}`);
-      if (this.filesDir.length > 0) {
+      if (DevMode.isOn() && this.filesDir.length > 0) {
         try {
           eng.writeWav(pcm, this.filesDir + '/last.wav');
         } catch (e) { /* 忽略 */ }
@@ -2507,6 +2470,10 @@ struct Index {
       });
     };
     this.host.controller = this.controller;
+    this.host.voiceInput.onState = (active: boolean) => { this.listening = active; };
+    this.host.voiceInput.onDraft = (text: string) => {
+      this.draft = this.draft.length > 0 ? this.draft + ' ' + text : text;
+    };
     this.host.onStatus = (s: string) => {
       this.probeText = s;
       this.flashStatus();
@@ -2577,6 +2544,7 @@ struct Index {
     this.pageVisible = true;
     // 页面重新可见：恢复气泡/播放门控（后台期间被抑制的旧回调不会再冒泡）
     this.host.onPageShown();
+    this.startDebugInbox();
     // 主动关怀：回前台问候 + 前台定时器（60s；离开页面/后台时在 onPageHide 停掉）
     this.proactiveGreet('foreground');
     Proactive.startForegroundTimer((): string => this.cardLang, (u: ProactiveUtterance): void => {
@@ -2707,6 +2675,8 @@ struct Index {
     }
     this.logDiag('onPageHide: stop speech & hide bubble');
     this.rcaSync('pageHide seq=' + this.pageShowSeq);
+    DebugInbox.stop();
+    this.host.voiceInput.cancel();
     this.host.onPageHidden();
     Proactive.stopForegroundTimer();
   }
@@ -2720,6 +2690,8 @@ struct Index {
       this.pageSettledTimer = -1;
     }
     Proactive.stopForegroundTimer();
+    DebugInbox.stop();
+    this.host.voiceInput.destroy();
     this.host.interruptSpeech('page-destroy');
     const eng: VitsEngine | null = this.host.engine;
     if (eng !== null) {
@@ -2755,10 +2727,24 @@ struct Index {
     this.logDiag('applyPersona: setSystemPrompt ' + text.length + ' 字 ms=' + (Date.now() - tSet));
   }
 
+  private closeInput(): void {
+    this.host.voiceInput.cancel();
+    this.showInput = false;
+  }
+
+  private startDebugInbox(): void {
+    if (!DebugInbox.DEBUG_ENABLED || !this.pageVisible || !this.privacyAgreed || !this.host.filesDir) {
+      return;
+    }
+    DebugInbox.start(this.host.filesDir, (text: string) => {
+      this.host.chat(text).catch((e: Error) => this.logDiag('debug-in FAILED: ' + e.message));
+    });
+  }
+
   /** 返回键：输入框开着就只是收起，不退出 App */
   onBackPress(): boolean {
     if (this.showInput) {
-      this.showInput = false;
+      this.closeInput();
       return true;
     }
     return false;
@@ -3289,17 +3275,7 @@ struct Index {
     this.logDiag('engine: ' + (this.engineOn ? 'host-page(web/engine-host.html)' : 'legacy(web/index.html)')
       + ' source=' + EngineBridge.enabledSource());
 
-    // 【调试通道】把 sandbox/debug_in.txt 的内容当成用户输入处理（上架前关掉）
-    // 用法：hdc shell "echo 九点叫我 > <files>/debug_in.txt"
-    // 为什么需要：uitest 模拟「开输入框→打字→点发送」在真机上经常打空，
-    // 导致「测了半天其实什么都没发出去」。此通道走的是同一个 chat() 入口。
-    DebugInbox.start(this.ctx.filesDir, (t: string) => {
-      this.logDiag('debug-in: ' + t);
-      // chat() 在 VitsHost 上（文字对话的三层路由都在那儿），不是 Index 的方法
-      this.host.chat(t).catch((e: Error) => {
-        this.logDiag('debug-in FAILED: ' + e.message);
-      });
-    });
+    this.startDebugInbox();
     // ★ 资源目录（Download 专属子目录）：2026-12-17 起统一在 boot 末尾的
     // 「引导/模式选择完成 → 首次回首页」分支里走 scheduleDownloadDirSetup()。
     //
@@ -3599,6 +3575,15 @@ struct Index {
     return out;
   }
 
+  private replaceVoiceEngine(next: VitsEngine | null): void {
+    const previous: VitsEngine | null = this.host.engine;
+    this.engine = next;
+    this.host.engine = next;
+    if (previous !== null && previous !== next) {
+      previous.releaseAudio().catch((e: Error) => this.logDiag('releaseAudio: ' + e.message));
+    }
+  }
+
   /**
    * 提交一套声音（CardSessionDeps.commitVoice 的实现）。
    *
@@ -3619,9 +3604,8 @@ struct Index {
       // 文字降级卡：卡有语音声明但模型不可用（占位/坏文件）。清空引擎，人设与 cardLang 照常生效；
       // speakText 会在 engine===null 时提前返回（不占 pending），气泡由 bubbleRender 排
       // 文本时长兜底 → hidden by=timeout。不崩、不卡气泡、不占 TTS 串行链。
-      this.engine = null;
+      this.replaceVoiceEngine(null);
       this.g2p = null;
-      this.host.engine = null;
       this.host.g2p = null;
       this.host.lines = [];
       this.host.speakerId = r.speakerId;
@@ -3638,9 +3622,8 @@ struct Index {
       // 真走到这里说明 deps 的实现坏了，必须让调用方失败而不是静默换半个引擎。
       throw new Error('commitVoice: VoiceLoadResult 缺 engine/g2p');
     }
-    this.engine = eng;
+    this.replaceVoiceEngine(eng);
     this.g2p = gp;
-    this.host.engine = eng;
     this.host.g2p = gp;
     this.host.lines = r.lines;
     this.host.speakerId = r.speakerId;
@@ -3669,6 +3652,9 @@ struct Index {
    * 注意：文本与 ReminderEdit 的默认台词保持一致，改了那边这里也要跟着改。
    */
   private async dumpReminderVoices(): Promise<void> {
+    if (!DebugInbox.DEBUG_ENABLED) {
+      return;
+    }
     const eng: VitsEngine | null = this.engine;
     const g2p: G2P | null = this.g2p;
     const dir: string = this.host.filesDir;
@@ -3719,7 +3705,7 @@ struct Index {
           if (gr.ids.length === 0) {
             continue;
           }
-          const r: SynthResult = await eng.synth(gr.ids, null, this.host.speakerId, 1.0, 0.667, null);
+          const r: SynthResult = await eng.synthWithTimeout(gr.ids, this.host.speakerId, 8000);
           chunks.push(r.audio);
         }
         if (chunks.length === 0) {
@@ -3750,14 +3736,23 @@ struct Index {
   }
 
   /** 加载人格模型（GGUF），失败不影响基础对话 */
-  private async loadPersona(): Promise<void> {
+  private personaLoads: Promise<void> = Promise.resolve();
+  private importingPersona: boolean = false;
+
+  private loadPersona(upload: PersonaImport | null = null): Promise<void> {
+    const job: Promise<void> = this.personaLoads.then(() => this.loadPersonaOnce(upload));
+    this.personaLoads = job.catch((e: Error) => this.logDiag('loadPersona: ' + e.message));
+    return job;
+  }
+
+  private async loadPersonaOnce(upload: PersonaImport | null): Promise<void> {
     if (this.ctx === null) {
       return;
     }
     // 2026-12-17 用户决定：App 层热/内存门控已撤（交给系统热管理与 LMK/OOM 回收）。
     // 这里只读一次内存/热档写 diag 供观察（summary 带 thermal=），不因 MemAvailable/SwapFree 跳过加载。
     const mem0: MemorySnapshot = MemoryGuard.read();
-    const gguf: string = await this.resolvePersonaModel(this.ctx.filesDir);
+    const gguf: string = upload !== null ? upload.destination : await this.resolvePersonaModel(this.ctx.filesDir);
     if (gguf.length === 0) {
       this.probeText = '（未找到人格模型，语音仍可用）';
       return;
@@ -3846,7 +3841,10 @@ struct Index {
     const p = new PersonaEngine();
     try {
       const persona: string = (AppStorage.get<string>('personaOverride') ?? '') as string;
-      const desc: string = await p.load(gguf, persona.length > 0 ? persona : PersonaEngine.DEFAULT_PROMPT, this.host.filesDir);
+      const desc: string = await p.load(upload !== null ? upload.staged : gguf, persona.length > 0 ? persona : PersonaEngine.DEFAULT_PROMPT, this.host.filesDir);
+      if (upload !== null) {
+        upload.commit();
+      }
       this.host.persona = p;
       // 把引擎引用暴露给二级页面（ReminderEdit 等）——
       // 它们不能自己 new PersonaEngine（会多占 1.3GB），只能通过这个只读桥接用
@@ -3937,7 +3935,13 @@ struct Index {
       }, warmDelayMs);
     } catch (e) {
       const err = e as BusinessError;
+      if (this.host.persona !== p) {
+        p.free();
+      }
       this.probeText = '人格模型加载失败: ' + err.message;
+      if (upload !== null) {
+        throw new Error(err.message);
+      }
     }
   }
 
@@ -4087,7 +4091,7 @@ struct Index {
     this.probeText = `VITS: 用 ${backendText} 重新加载…`;
     // 换引擎前先停掉旧引擎的播放/排队并清气泡（否则旧 AudioRenderer 会继续出声）
     this.host.interruptSpeech('reload-engine');
-    this.host.engine = null;
+    this.replaceVoiceEngine(null);
     // 只有「本来就是 NPU，失败后退回 CPU 重试」才允许再进来一次。
     // ⚠️ 不加这个条件的话，CPU 上也失败时 catch 里会无限递归调自己
     //    （删掉内置模型后 currentCardRoot 可能指向一个不存在的路径，2026-12-12 实测风险点）。
@@ -4107,9 +4111,8 @@ struct Index {
       const g2p = new G2P(meta.symbols, meta.add_blank);
       g2p.loadWithFallback(this.rm, prefix, meta.kana_table, meta.accent_dict, meta.g2p_type, this.cardLang);
       this.logDiag(g2p.stats.summary());
-      this.engine = engine;
+      this.replaceVoiceEngine(engine);
       this.g2p = g2p;
-      this.host.engine = engine;
       this.host.g2p = g2p;
       this.host.cardLang = this.cardLang;
       this.host.speakerId = meta.speakers.length > 0 ? meta.speakers[0].id : 0;
@@ -4457,6 +4460,7 @@ struct Index {
     this.rcaSync('activate.begin card=' + card.id + ' notify=' + (notify ? '1' : '0')
       + ' seq=' + this.pageShowSeq + ' oldName=' + oldName);
     // 切卡前打断旧卡：停 AudioRenderer、停止旧 LLM 生成、立即清气泡（不残留）
+    this.host.voiceInput.cancel();
     this.host.interruptSpeech('switch-card');
     // 2026-12-15：切卡同时切上下文归属 —— 记忆 / 状态 / 历史 / 日记都按 card id 分文件。
     // 先改 host.cardId 并刷新提示词上下文（之后 CardSession 应用新人格时，记忆/历史字段仍属于新卡）。
@@ -4751,106 +4755,68 @@ struct Index {
   /** 顶部：角色名胶囊 + 三个圆形按钮 */
   @Builder
   TopBar() {
-    Row() {
-      // 角色名（点进角色卡页面）
-      // 用 Button 而不是 Row：Row 只靠 padding 撑开时点击区域不可靠，
-      // 实测会穿透到下面的 Web 图层。
-      Stack() {
-        Row() {
-          Text(this.cardName)
-            .fontSize(15)
-            .fontColor(Theme.textMain)
-            .fontWeight(FontWeight.Medium)
-          Text('›')
-            .fontSize(15)
-            .fontColor(Theme.textSub)
-            .margin({ left: 6 })
-        }
+    Row({ space: 8 }) {
+      // 原来的角色名和 + 指向同一页，合成一个入口，为长名字留出空间。
+      Row({ space: 8 }) {
+        Circle()
+          .width(7)
+          .height(7)
+          .fill(this.hasCard ? Theme.accent : Theme.gold)
+        Text(this.hasCard ? this.cardName : '添加角色')
+          .fontSize(15)
+          .fontColor(Theme.textMain)
+          .fontWeight(FontWeight.Medium)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+        Text(this.hasCard ? '›' : '＋')
+          .fontSize(18)
+          .fontColor(Theme.textSub)
       }
-      .width(112)
-      .height(34)
-      .alignContent(Alignment.Center)
-      .backgroundColor(Theme.panelSoft)
-      .borderRadius(17)
+      .constraintSize({ maxWidth: '45%' })
+      .padding({ left: 14, right: 12 })
+      .height(Theme.btn)
+      .backgroundColor(Theme.overlay)
+      .borderRadius(Theme.radius)
+      .accessibilityText('角色卡，' + this.cardName)
       .onClick(() => {
         router.pushUrl({ url: 'pages/Cards' });
       })
 
       Blank()
 
-      // ＋ 添加角色卡
-      Stack() {
-        Text('+')
-          .fontSize(24)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Theme.accent)
-      }
-      .width(Theme.btn)
-      .height(Theme.btn)
-      .alignContent(Alignment.Center)
-      .backgroundColor(Theme.panelSoft)
-      .borderRadius(Theme.radius)
-      .margin({ left: 8 })
-      .onClick(() => {
-        router.pushUrl({ url: 'pages/Cards' });
-      })
-
-      // 模型（导入人格模型）
-      Stack() {
-        Rect()
-          .width(18)
-          .height(18)
-          .radius(4)
-          .fillOpacity(0)
-          .stroke(Theme.gold)
-          .strokeWidth(1.6)
-        Rect()
-          .width(7)
-          .height(7)
-          .radius(1.5)
-          .fill(Theme.gold)
-      }
-      .width(Theme.btn)
-      .height(Theme.btn)
-      .alignContent(Alignment.Center)
-      .backgroundColor(Theme.accentDeep)
-      .borderRadius(Theme.radius)
-      .margin({ left: 8 })
-      .onClick(() => {
-        this.importPersonaModel();
-      })
+      Button('模型')
+        .height(Theme.btn)
+        .padding({ left: 13, right: 13 })
+        .fontSize(14)
+        .fontColor(Theme.gold)
+        .backgroundColor(Theme.overlay)
+        .borderRadius(Theme.radius)
+        .accessibilityText('导入人格模型')
+        .onClick(() => {
+          this.importPersonaModel();
+        })
 
       if (this.hasCard) {
-        // 对话（开/关输入栏）
-        Stack() {
-          Column() {
-            Rect()
-              .width(18)
-              .height(13)
-              .radius(4)
-              .fill(Theme.accent)
-            Rect()
-              .width(4)
-              .height(4)
-              .radius(1)
-              .fill(Theme.accent)
-              .margin({ top: -2, right: 7 })
+        Button(this.showInput ? '收起' : '对话')
+          .height(Theme.btn)
+          .padding({ left: 16, right: 16 })
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.showInput ? Theme.accent : Theme.onAccent)
+          .backgroundColor(this.showInput ? Theme.overlay : Theme.accent)
+          .borderRadius(Theme.radius)
+          .onClick(() => {
+            if (this.showInput) {
+            this.closeInput();
+          } else {
+            this.showInput = true;
           }
-          .alignItems(HorizontalAlign.End)
-        }
-      .width(Theme.btn)
-        .height(Theme.btn)
-        .alignContent(Alignment.Center)
-        .backgroundColor(this.showInput ? Theme.accentDeep : Theme.panelSoft)
-        .borderRadius(Theme.radius)
-        .margin({ left: 8 })
-        .onClick(() => {
-          this.showInput = !this.showInput;
-        })
+          })
       }
-      }
+    }
     .width('100%')
-    .padding({ left: 18, right: 18, top: 12 })
+    .padding({ left: 16, right: 16, top: 12 })
   }
 
   /** 底部状态条：显示最近一次操作结果，4 秒后淡出 */
@@ -4888,7 +4854,7 @@ struct Index {
    *
    * 三个约束都写在这里，改的时候别破坏：
    *  1. **不遮挡输入**：位置是「距底 74vp（输入栏打开时）/ 10vp（关闭时）」，
-   *     输入栏那一行按钮的顶边在距底 64vp，标识落在它上方而不是压在上面；
+   *     输入栏的顶边在距底约 70vp，标识落在它上方而不是压在上面；
    *  2. **不抢焦点**：纯 Text + `hitTestBehavior(None→Transparent)`，不参与焦点、不吃触摸，
    *     点它等于点底下的 Live2D（和状态条一样穿透）；
    *  3. **弱化但可辨**：11fp + Theme.textSub（不是主色，不是正文亮色），
@@ -5084,7 +5050,7 @@ struct Index {
   InputBar() {
     Column() {
       Blank()
-      Row() {
+      Row({ space: 6 }) {
         // 麦克风
         Stack() {
           Column() {
@@ -5104,25 +5070,21 @@ struct Index {
         .width(Theme.btn)
         .height(Theme.btn)
         .alignContent(Alignment.Center)
-        .backgroundColor(Theme.panel)
+        .backgroundColor(Theme.panelSoft)
         .borderRadius(Theme.radius)
-        .margin({ right: 8 })
+        .accessibilityText(this.listening ? '停止录音' : '开始语音输入')
         .onClick(() => {
-          if (this.listening) {
-            this.listening = false;
-            this.host.stopVoice();
-          } else {
-            this.listening = true;
-            this.host.startVoice();
-          }
+          this.host.toggleVoice();
         })
 
         // 输入框
-        TextInput({ placeholder: '和她说点什么…', text: this.draft })
-          .fontSize(14)
+        TextInput({ placeholder: this.listening ? '正在聆听…' : '说点什么…', text: this.draft })
+          .fontSize(15)
           .fontColor(Theme.textMain)
           .placeholderColor(Theme.textDim)
           .backgroundColor(Theme.panel)
+          .padding({ left: 6, right: 6 })
+          .enterKeyType(EnterKeyType.Send)
           .height(Theme.btn)
           .borderRadius(Theme.radius)
           .layoutWeight(1)
@@ -5136,12 +5098,11 @@ struct Index {
         // 发送
         Button('发送')
           .fontSize(14)
-          .width(68)
+          .width(62)
           .height(Theme.btn)
           .fontColor(Theme.onAccent)
           .backgroundColor(Theme.accent)
           .borderRadius(Theme.radius)
-          .margin({ left: 8 })
           .onClick(() => {
             this.host.chat(this.draft);
           })
@@ -5157,124 +5118,55 @@ struct Index {
         .alignContent(Alignment.Center)
         .backgroundColor(Theme.panelSoft)
         .borderRadius(Theme.radius)
-        .margin({ left: 8 })
+        .accessibilityText('关闭输入栏')
         .onClick(() => {
-          this.showInput = false;
+          this.closeInput();
         })
       }
       .width('100%')
-      .padding({ left: 16, right: 16, bottom: 24 })
+      .constraintSize({ maxWidth: 640 })
+      .padding(5)
+      .backgroundColor(Theme.panel)
+      .borderRadius(Theme.radius + 5)
+      .border({ width: 1, color: this.listening ? Theme.danger : AppColors.line })
+      .margin({ bottom: 14 })
     }
     .width('100%')
     .height('100%')
+    .padding({ left: 12, right: 12 })
+    .alignItems(HorizontalAlign.Center)
     .justifyContent(FlexAlign.End)
   }
 
   // ---- 模型导入 ----
 
-  /** 导入人格模型（GGUF）：分块拷贝，避免一次读 1.3 GB 撑爆内存 */
+  /** 先加载暂存文件，成功后才替换旧 inode。所有加载共用队列。 */
   async importPersonaModel(): Promise<void> {
-    if (this.ctx === null) {
+    if (this.ctx === null || this.importingPersona) {
       return;
     }
+    this.importingPersona = true;
+    const upload = new PersonaImport(this.ctx.filesDir);
     try {
       const opts = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = 1;
-      const p = new picker.DocumentViewPicker(this.ctx);
-      const uris: string[] = await p.select(opts);
-      if (uris === undefined || uris.length === 0) {
+      const uris = await new picker.DocumentViewPicker(this.ctx).select(opts);
+      if (!uris || uris.length === 0) {
         return;
       }
-      const uri: string = uris[0];
-      const dir: string = this.ctx.filesDir + '/persona';
-      try {
-        if (!fileIo.accessSync(dir)) {
-          fileIo.mkdirSync(dir, true);
-        }
-      } catch (e) { /* 已存在 */ }
-
-      const dst: string = dir + '/persona.gguf';
-      // ★ 先写临时文件，校验通过后再原子替换 —— 绝不 TRUNC 正在被 mmap 的目标文件。
-      //
-      // 为什么（2026-11-29 05:20 的 CppCrash 就是这么来的）：
-      // llama.cpp 把 GGUF mmap 进地址空间，推理线程直接读这些映射页。
-      // 若此时对**同一个文件**做 TRUNC / 覆盖写，映射页失效，
-      // 下一次访问就是 SIGBUS(BUS_OBJERR)（当时栈顶是 ggml_vec_dot_iq3_s_q8_K）。
-      // 写临时文件时 mmap 的还是旧 inode；rename 之后旧 inode 只是被 unlink，
-      // 已映射的页仍然有效，直到旧 context free() 真正释放。
-      const tmp: string = dir + '/persona.gguf.new';
-      const src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      const out = fileIo.openSync(tmp,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-      const CHUNK: number = 4 * 1024 * 1024;
-      const buf = new ArrayBuffer(CHUNK);
-      let total: number = 0;
       this.probeText = '导入人格模型…';
-      try {
-        while (true) {
-          const n: number = fileIo.readSync(src.fd, buf);
-          if (n <= 0) {
-            break;
-          }
-          fileIo.writeSync(out.fd, buf.slice(0, n));
-          total += n;
-          if (total % (64 * 1024 * 1024) === 0) {
-            this.probeText = `导入中… ${Math.round(total / 1024 / 1024)} MB`;
-          }
-        }
-      } finally {
-        fileIo.closeSync(src);
-        fileIo.closeSync(out);
-      }
-      const mb: number = Math.round(total / 1024 / 1024);
-      this.logDiag('import persona: ' + mb + ' MB');
-
-      // 体积校验：真正可用的人格模型都在 1 GB 以上。
-      // 小于 500 MB 的多半是 MTP draft、残档或选错文件。
-      // （用户实际碰过：把 93 MB 的 MTP draft 当主模型导入，然后怎么也跑不起来）
-      if (mb < 500) {
-        this.probeText = `导入的文件只有 ${mb} MB，不像完整模型，已忽略`;
-        promptAction.showToast({
-          message: `❌ 只有 ${mb} MB，看起来不是完整模型（已忽略）`,
-          duration: 4000
-        });
-        try {
-          fileIo.unlinkSync(tmp);
-        } catch (e) { /* 删不掉也无所谓 */ }
-        return;
-      }
-
-      // 校验通过 —— 现在才动正式文件。rename 覆盖是原子的：
-      // 旧 inode 上的 mmap 依旧有效，正在跑的推理不会 SIGBUS。
-      try {
-        fileIo.renameSync(tmp, dst);
-      } catch (e) {
-        // 个别机型 rename 覆盖已存在文件会失败：先 unlink 再 rename。
-        // unlink 对已 mmap 的旧 inode 是安全的（inode 不会立即释放）。
-        this.logDiag('import: rename 覆盖失败，退回 unlink+rename');
-        try {
-          fileIo.unlinkSync(dst);
-        } catch (e2) { /* 旧文件不存在 */ }
-        fileIo.renameSync(tmp, dst);
-      }
-
-      this.probeText = `已导入 ${mb} MB，正在加载…`;
-      promptAction.showToast({ message: `已导入 ${mb} MB，正在加载…`, duration: 2500 });
-
-      await this.loadPersona();
-
-      // 加载完再报一次真实结果（不能不管成败都说「已加载」）
-      if (this.host.persona !== null && this.host.persona.isReady()) {
-        promptAction.showToast({ message: `✓ 模型就绪（${mb} MB）`, duration: 2200 });
-      } else {
-        promptAction.showToast({
-          message: `⚠ 模型加载失败，详见 diag.log`,
-          duration: 4000
-        });
-      }
+      await upload.prepare(uris[0], (mb: number) => {
+        this.probeText = '导入中… ' + mb + ' MB';
+      });
+      this.probeText = '正在验证并加载新模型…';
+      await this.loadPersona(upload);
+      promptAction.showToast({ message: '模型已加载', duration: 2200 });
     } catch (e) {
-      const err = e as BusinessError;
-      this.probeText = '导入失败: ' + err.message;
+      this.probeText = '导入失败: ' + (e as Error).message;
+      this.flashStatus();
+    } finally {
+      upload.discard();
+      this.importingPersona = false;
     }
   }
 }

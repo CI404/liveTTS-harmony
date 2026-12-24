@@ -1,3 +1,4 @@
+import { CardTilePresenter, CardTileData } from '../services/CardTilePresenter';
 import { router } from '@kit.ArkUI';
 import { promptAction } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -59,14 +60,8 @@ class Skin {
   static readonly rCard: number = 16;
   static readonly rTile: number = 14;
   static readonly rPill: number = 5;
-  /** 顶栏圆形按钮直径（比首页的 40 小一号，二级页顶栏更轻） */
-  static readonly btn: number = 36;
-}
-
-/** 卡片头像的「底 + 字」两色，由名字稳定散列得到 */
-interface CardTint {
-  bg: string;
-  fg: string;
+  static readonly btn: number = 44;
+  static readonly inset: number = 18;
 }
 
 /**
@@ -78,9 +73,9 @@ interface CardTint {
  *
  * | 元素 | 改造前 | 改造后 |
  * |---|---|---|
- * | 顶栏 | 返回 + 标题 + 人格 + ⏰ + ＋添加（4 个可点元素） | 返回 + 标题 + ＋（只留选卡主线） |
+ * | 顶栏 | 返回 + 标题 + 人格 + ⏰ + ＋添加（4 个可点元素） | 返回 + 标题 + 导入 |
  * | 卡片 | 名字 + 一行灰字 + 红色「删除」按钮 | 色块头像 + 名字 + 副标题 + 能力标签 + 行尾小图标 |
- * | 当前卡 | 只换背景色 | 左侧 3vp 主色条 + 深绿底 + 「使用中」角标 |
+ * | 当前卡 | 只换背景色 | 薄荷色描边 + 深绿底 + 「使用中」角标 |
  * | 人格 / 提醒 | 挤在顶栏 | 列表下方四个入口瓷片（人格设置 · 人格模型 · 角色卡库 · 提醒） |
  * | NPU / 内存 / 资源目录 | 3 张平铺卡片 + 一排按钮，占半屏 | 默认折叠的「高级设置」，摘要常显 |
  * | 大屏 | 单列，右侧留白 | ≥600vp 两列网格 |
@@ -92,7 +87,9 @@ interface CardTint {
 struct Cards {
   private cards: CardManager | null = null;
 
-  @State list: CardInfo[] = [];
+  @State list: CardTileData[] = [];
+  private cardsById: Map<string, CardInfo> = new Map<string, CardInfo>();
+  private modelNames: Map<string, string> = new Map<string, string>();
   @State status: string = '';
   @State busy: boolean = false;
 
@@ -105,7 +102,7 @@ struct Cards {
    * 而且轻卡沿用旧引擎时压根不写 —— 所以 `c.id === this.current` 几乎永远不成立，
    * 「使用中」角标从来没亮过。现在改用和 Index 同一个数据源。
    */
-  @State activeId: string = '';
+  private activeId: string = '';
 
   /** 实验性开关：用 NPU 跑 VITS（可能不支持算子或音质变化） */
   @StorageLink('useNpu') useNpu: boolean = false;
@@ -182,6 +179,8 @@ struct Cards {
   /** 外观绑定面板 */
   @State bindOpen: boolean = false;
   @State bindCardId: string = '';
+  @State sheetModelId: string = '';
+  @State sheetSummary: string = '当前：未绑定外观';
   @State bindCardName: string = '';
   @State bindModels: Live2DModelInfo[] = [];
   @State bindCandidates: Live2DMatch[] = [];
@@ -201,15 +200,13 @@ struct Cards {
     if (ctx) {
       this.cards = new CardManager(ctx);
       this.rootUri = this.cards.getRootUri();
-      this.refresh();
+      this.refresh(true);
       this.refreshDevMode();
       this.syncRepackFlagFromDisk();
       // 首次 AI 语音提示开关：以磁盘为准（默认开；文件不存在也按开显示）
       this.aiVoiceOn = PrivacyConsent.isVoiceNoticeEnabled(ctx.filesDir);
-      // 卡 v3：扫 live2d/ 库、合并 bindings.json、自动匹配（只读小文件；失败只记 libNote）
-      this.syncLive2d();
       // 进页面顺手同步一次公共目录：只补新增/变化的，没变化时很便宜（读清单 + 比 size）
-      this.autoSync();
+      this.autoSync(false);
     } else {
       this.status = '无 context';
     }
@@ -277,7 +274,8 @@ struct Cards {
   }
 
   /** 写 `<model>.repack.txt`（off/on），并同步 AppStorage */
-  private setRepackOff(off: boolean): void {    const ctx = this.getUIContext().getHostContext();
+  private setRepackOff(off: boolean): void {
+    const ctx = this.getUIContext().getHostContext();
     if (!ctx) {
       return;
     }
@@ -324,7 +322,7 @@ struct Cards {
     }
   }
 
-  private refresh(): void {
+  private refresh(scanLibrary: boolean = false): void {
     // 用局部引用而不是每次都 this.cards.xxx：和 chooseRoot / autoSync 同一个写法，
     // ArkTS 对「属性上的 null 收窄」不总是跟得住，局部变量最稳。
     const mgr: CardManager | null = this.cards;
@@ -332,9 +330,18 @@ struct Cards {
       return;
     }
     try {
-      this.list = mgr.listAll();
+      const cards: CardInfo[] = mgr.listAll();
+      this.cardsById.clear();
+      for (const card of cards) {
+        this.cardsById.set(card.id, card);
+      }
       // 「使用中」以 active.txt 为准（和 Index 启动时选卡同一份数据源，见 activeId 的注释）
       this.activeId = mgr.getActiveId();
+      if (scanLibrary) {
+        this.syncLive2d(cards);
+      } else {
+        this.rebuildTiles(mgr);
+      }
       // 数量交给列表上方的统计行；状态行只留「最近一次操作的结果」，
       // 否则每次刷新都会把「已导入 / 已删除 / 已切换」这类反馈冲掉。
       this.status = '';
@@ -373,6 +380,24 @@ struct Cards {
     }
   }
 
+  private confirmRemove(c: CardTileData): void {
+    AlertDialog.show({
+      title: '移除「' + c.name + '」？',
+      message: c.fromRoot ? '将移除本机副本，公共目录中的源文件会保留。' : '将删除本机的角色卡文件，删除后需重新导入。',
+      autoCancel: true,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '移除',
+        action: () => {
+          const current: CardInfo | undefined = this.cardsById.get(c.id);
+          if (current !== undefined && current.name === c.name && current.fromRoot === c.fromRoot) {
+            this.removeCard(current);
+          }
+        }
+      }
+    });
+  }
+
   private removeCard(c: CardInfo): void {
     if (this.cards === null) {
       return;
@@ -388,101 +413,6 @@ struct Cards {
   /** 统计行文案 */
   private countText(): string {
     return `共 ${this.list.length} 张卡`;
-  }
-
-  /**
-   * 卡片头像里的字：中日文取 1 个字，拉丁字母/数字取 2 个（HK416 → HK）。
-   * 46vp 的方块里塞多了会挤，取 2 个是上限。
-   */
-  private initialsOf(name: string): string {
-    if (name.length === 0) {
-      return '?';
-    }
-    const first: string = name.charAt(0);
-    if (/[0-9A-Za-z]/.test(first) && name.length > 1) {
-      return name.slice(0, 2).toUpperCase();
-    }
-    return first;
-  }
-
-  /**
-   * 头像配色：按名字稳定散列到 3 套（主色 / 金色 / 深青）。
-   *
-   * 为什么必须稳定：色块是「这张卡」的身份锚点，同一张卡每次进来都得同一个颜色，
-   * 否则图鉴感就变成了随机噪声。散列只影响显示，不落盘、不参与任何判断。
-   */
-  private tintOf(name: string): CardTint {
-    let h: number = 0;
-    for (let i = 0; i < name.length; i++) {
-      h = (h * 31 + name.charCodeAt(i)) % 9973;
-    }
-    const out: CardTint = { bg: Skin.accentDeep, fg: Skin.accent };
-    if (h % 3 === 0) {
-      out.bg = Skin.tintAccent;
-      out.fg = Skin.accent;
-    } else if (h % 3 === 1) {
-      out.bg = Skin.tintGold;
-      out.fg = Skin.gold;
-    }
-    return out;
-  }
-
-  /**
-   * 能力标签行（不再复用 `c.detail`）。
-   *
-   * 为什么不直接用 detail：CardManager.summaryOf 里带着「公共目录」，
-   * 而来源已经用独立角标显示了 —— 一行里出现两次同样的信息，就是视觉噪音。
-   *
-   * 2026-12-12：`'builtin'`（内置外观/语音）已随内置资产下线，标签改成
-   * 「有自带 / 没自带」两态 —— 没有自带外观时画布是空的，必须让用户看出来。
-   */
-  private capabilityLine(c: CardInfo): string {
-    const parts: string[] = [];
-    if (c.isPmx()) {
-      // PMX/MMD：3D 模型 + 动作，和 Live2D 不是一类，标签要能一眼分开
-      parts.push(c.animMotion.length > 0 ? 'PMX 3D 外观 · 带动作' : 'PMX 3D 外观');
-    } else {
-      parts.push(c.live2d.length > 0 ? '自定义外观' : '无自带外观');
-    }
-    if (c.vitsDir.length > 0) {
-      parts.push('自带语音');
-    } else {
-      // 没有自带语音时必须说清楚：否则用户会以为听到的是卡自己的声音
-      parts.push('无自带语音');
-    }
-    if (c.personaText.length > 0) {
-      parts.push('自定义人格');
-    }
-    if (c.linesFile.length > 0) {
-      parts.push('专属台词');
-    } else {
-      // 没有台词库时明确告知：长按仍走 LLM 生成；只有 LLM 失败才用内置通用短句兜底
-      parts.push('无自带台词（长按走 LLM，失败兜底内置短句）');
-    }
-    return parts.join(' · ');
-  }
-
-  /** 「没有自带外观 / 语音」要给警示色，其他标签保持安静的灰色 */
-  private capabilityWarn(c: CardInfo): boolean {
-    // v3：外部 Live2D 库的绑定也算「有外观」，否则绑定后卡片还一直报缺外观
-    const mgr: CardManager | null = this.cards;
-    const hasAppearance: boolean = c.isPmx() || c.live2d.length > 0
-      || (mgr !== null && mgr.getAvatarBinding(c.id) !== null);
-    return c.ok && (c.vitsDir.length === 0 || !hasAppearance);
-  }
-
-  /**
-   * 能力行 / 错误行的颜色。
-   *
-   * 三种情况分开写在这里，而不是在 build 里套嵌套三元 ——
-   * 语义是「卡没问题 = 灰；卡没语音 = 黄；卡读不出来 = 黄（必须显眼）」，
-   * 阅读时一眼能对上。
-   */
-  private capabilityColor(c: CardInfo): string {
-    if (!c.ok) {
-      return Skin.warn;
-    }
-    return this.capabilityWarn(c) ? Skin.warn : Skin.textDim;
   }
 
   /** 折叠头摘要：不展开也能确认三个开关的现状 */
@@ -586,74 +516,45 @@ struct Cards {
    * index.avatarBinding、给带 live2dHint 的卡自动匹配（只写 high 且唯一领先的 auto 绑定）。
    * 任何失败只更新 libNote，不影响卡片列表 / 切卡。
    */
-  private syncLive2d(): void {
+  private syncLive2d(snapshot?: CardInfo[]): void {
     const mgr: CardManager | null = this.cards;
     const ctx = this.getUIContext().getHostContext();
-    if (mgr === null || !ctx) {
+    if (mgr === null) {
+      return;
+    }
+    if (!ctx) {
+      this.rebuildTiles(mgr);
       return;
     }
     try {
-      const res: Live2DSyncResult = Live2DLibrary.sync(ctx.filesDir, mgr);
+      const res: Live2DSyncResult = Live2DLibrary.sync(ctx.filesDir, mgr, snapshot);
       this.allModels = res.models;
+      this.modelNames = res.modelNames;
       this.libNote = res.note;
       this.bindTick++;
     } catch (e) {
       const err = e as BusinessError;
       this.libNote = 'Live2D 库扫描失败：' + err.message;
     }
+    if (this.bindCardId.length > 0) {
+      const binding: AvatarBinding | null = mgr.getAvatarBinding(this.bindCardId);
+      this.sheetModelId = binding !== null ? binding.modelId : '';
+      this.sheetSummary = this.currentBindingText(binding);
+    }
+    this.rebuildTiles(mgr);
   }
 
   /** 模型展示名（找不到用 modelId 兜底） */
   private modelNameOf(modelId: string): string {
-    for (let i = 0; i < this.allModels.length; i++) {
-      if (this.allModels[i].modelId === modelId) {
-        const nm: string = this.allModels[i].name;
-        return nm.length > 0 ? nm : modelId;
-      }
-    }
-    return modelId;
+    return this.modelNames.get(modelId) ?? modelId;
   }
 
-  /**
-   * 卡片上的「外观」一行：
-   *   PMX → 3D 模型（卡内）；内嵌 live2d → Live2D（卡内）；
-   *   有绑定 → 模型名（未确认的自动匹配标注「待确认」）；
-   *   无绑定无 3D → 「未绑定外观」（点这行打开绑定面板，不崩）。
-   */
-  private appearanceLine(c: CardInfo): string {
-    if (c.isPmx()) {
-      return '外观：3D 模型（卡内）';
+  private rebuildTiles(mgr: CardManager): void {
+    const rows: CardTileData[] = CardTilePresenter.rows(this.cardsById, this.activeId, this.modelNames, mgr);
+    if (rows.length === this.list.length && rows.every((r: CardTileData, i: number) => r.key === this.list[i].key)) {
+      return;
     }
-    if (c.live2d.length > 0) {
-      return '外观：Live2D（卡内）';
-    }
-    const mgr: CardManager | null = this.cards;
-    if (mgr !== null) {
-      const b: AvatarBinding | null = mgr.getAvatarBinding(c.id);
-      if (b !== null) {
-        const nm: string = this.modelNameOf(b.modelId);
-        if (b.source !== 'user' && !b.confirmed) {
-          return '外观：' + nm + '（待确认，点此绑定）';
-        }
-        return '外观：' + nm;
-      }
-    }
-    if (c.hasLive2dHint()) {
-      return '未绑定外观 · 有 Live2D 线索（点此绑定）';
-    }
-    return '未绑定外观 · 点此选择 Live2D 模型';
-  }
-
-  /** 外观行颜色：未绑定 = 警示色；自带外观 / 已绑定 = 次要说明色 */
-  private appearanceColor(c: CardInfo): string {
-    if (c.isPmx() || c.live2d.length > 0) {
-      return Skin.textSub;
-    }
-    const mgr: CardManager | null = this.cards;
-    if (mgr !== null && mgr.getAvatarBinding(c.id) !== null) {
-      return Skin.textSub;
-    }
-    return Skin.warn;
+    this.list = rows;
   }
 
   /** 打开「外观绑定」面板：先扫库，再按 §12.4 优先级算候选 */
@@ -677,12 +578,7 @@ struct Cards {
   }
 
   /** 当前绑定的一行说明（绑定面板顶部） */
-  private currentBindingText(): string {
-    const mgr: CardManager | null = this.cards;
-    if (mgr === null || this.bindCardId.length === 0) {
-      return '当前：未绑定外观';
-    }
-    const b: AvatarBinding | null = mgr.getAvatarBinding(this.bindCardId);
+  private currentBindingText(b: AvatarBinding | null): string {
     if (b === null) {
       return '当前：未绑定外观';
     }
@@ -690,20 +586,6 @@ struct Cards {
       : (b.source === 'packager' ? '打包器' : '自动匹配');
     return '当前绑定：' + this.modelNameOf(b.modelId) + '（' + b.modelId + ' · '
       + Live2DLibrary.basisText(b.basis, b.confidence) + ' · ' + src + '）';
-  }
-
-  private hasBindingFor(cardId: string): boolean {
-    const mgr: CardManager | null = this.cards;
-    return mgr !== null && mgr.getAvatarBinding(cardId) !== null;
-  }
-
-  private isBoundTo(cardId: string, modelId: string): boolean {
-    const mgr: CardManager | null = this.cards;
-    if (mgr === null) {
-      return false;
-    }
-    const b: AvatarBinding | null = mgr.getAvatarBinding(cardId);
-    return b !== null && b.modelId === modelId;
   }
 
   /** 模型一行的小字：入口 / 动作组数 / 贴图数 / 参数指纹前 12 位 */
@@ -743,7 +625,7 @@ struct Cards {
     if (mgr === null || this.bindCardId.length === 0) {
       return;
     }
-    const had: boolean = this.hasBindingFor(this.bindCardId);
+    const had: boolean = mgr.getAvatarBinding(this.bindCardId) !== null;
     mgr.declineAvatarBinding(this.bindCardId);
     this.bindTick++;
     this.bindOpen = false;
@@ -847,9 +729,8 @@ struct Cards {
       this.rootNote = (perr.length > 0 ? '持久化失败：' + perr + ' | ' : '')
         + (mk.length > 0 ? '子目录 ' + mk + '（用文件管理器手动建） | ' : '')
         + msg;
-      this.refresh();
+      this.refresh(true);
       this.refreshDevMode();
-      this.syncLive2d();
     } catch (e) {
       const err = e as BusinessError;
       this.rootNote = '选择目录失败 code=' + err.code + ' ' + err.message;
@@ -859,27 +740,30 @@ struct Cards {
   }
 
   /** 进页面自动同步：只补新增/变化的 zip，没变化时几乎零成本 */
-  private async autoSync(): Promise<void> {
+  private async autoSync(forceRefresh: boolean = true): Promise<void> {
     const mgr: CardManager | null = this.cards;
-    if (mgr === null || this.rootUri.length === 0) {
+    if (this.rootBusy || mgr === null || this.rootUri.length === 0) {
       return;
     }
     this.rootBusy = true;
     this.setCancel(false);
+    let changed: boolean = false;
     try {
       const msg: string = await mgr.syncPublicCards(
         (s: string) => {
           this.rootNote = s;
-        }, () => this.cancelCopy);
+        }, () => this.cancelCopy, '', () => { changed = true; });
       this.rootNote = msg;
-      this.refresh();
-      this.refreshDevMode();
-      this.syncLive2d();
     } catch (e) {
       const err = e as BusinessError;
       this.rootNote = '同步失败 code=' + err.code + ' ' + err.message;
     } finally {
       this.rootBusy = false;
+      // 首次展示已有快照。仅实际安装后再读取，手动同步仍检查外部文件变化。
+      if (changed || forceRefresh) {
+        this.refresh(true);
+        this.refreshDevMode();
+      }
     }
   }
 
@@ -945,12 +829,7 @@ struct Cards {
           .alignItems(HorizontalAlign.Start)
           // ★ 内容顶部对齐（实测曾被 Scroll 垂直居中，内容起始点下移 140px）
           .justifyContent(FlexAlign.Start)
-          // ★★ 页面级左右留白放在这一层：
-          //   各子组件都是 width('100%')，如果留白写在它们自己身上（padding），
-          //   只有**文字**缩进、**背景色块**仍是满屏 —— 高级设置的胶囊会贴死屏幕两边。
-          //   30vp 约 82px（展开屏宽 2584px）。这个值是试出来的：
-          //   16vp(44px) 太贴边，30vp(82px) 刚好，再大就显得空。
-          .padding({ left: 30, right: 30 })
+          .padding({ left: Skin.inset, right: Skin.inset })
         }
         .width('100%')
         .layoutWeight(1)
@@ -975,14 +854,6 @@ struct Cards {
     .backgroundColor(Skin.bg)
   }
 
-  /**
-   * 顶栏：只剩 [返回][标题][＋添加]。
-   *
-   * 改造前这里有 4 个可点元素（返回 / 人格 / ⏰ / ＋添加），右侧三个按钮互相抢
-   * 注意力，而这页的主线是「选一张卡」。所以：
-   *  - 「人格」「提醒」下沉到列表下方的入口瓷片（EntryTiles）—— 它们是配置，不是选卡；
-   *  - 「＋添加」从带文字的宽按钮改成主色实心圆形图标按钮，成为顶栏唯一的强调色。
-   */
   @Builder
   TopBar() {
     Row() {
@@ -996,41 +867,33 @@ struct Cards {
       .alignContent(Alignment.Center)
       .backgroundColor(Skin.panelSoft)
       .borderRadius(Skin.btn / 2)
+      .accessibilityText('返回')
       .onClick(() => {
         router.back();
       })
 
       Text('角色卡')
-        .fontSize(17)
+        .fontSize(21)
         .fontWeight(FontWeight.Medium)
         .fontColor(Skin.textMain)
         .margin({ left: 12 })
         .layoutWeight(1)
 
-      // ＋ 添加：唯一的强调色，图标化（旧版是「＋ 添加」文字按钮，占掉半条顶栏）
-      Stack() {
-        Text('+')
-          .fontSize(22)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Skin.onAccent)
-      }
-      .width(Skin.btn)
-      .height(Skin.btn)
-      .alignContent(Alignment.Center)
-      .backgroundColor(Skin.accent)
-      // 导入中（busy）整体压暗：不换色（换深色会让深色的 ＋ 看不见），避免连点开两个选择器
-      .opacity(this.busy ? 0.45 : 1)
-      .borderRadius(Skin.btn / 2)
-      .onClick(() => {
-        if (!this.busy) {
+      Button(this.busy ? '导入中…' : '＋ 导入')
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Skin.onAccent)
+        .padding({ left: 14, right: 14 })
+        .height(Skin.btn)
+        .backgroundColor(Skin.accent)
+        .enabled(!this.busy)
+        .borderRadius(Skin.btn / 2)
+        .onClick(() => {
           this.addCard();
-        }
-      })
+        })
     }
     .width('100%')
-    // 左右留白对齐内容区（Scroll 内部那层是 left/right: 30）：
-    // 之前这里只有上下 padding，返回键和＋会贴在屏幕边缘，比卡片还靠外。
-    .padding({ left: 30, right: 30, top: 12, bottom: 8 })
+    .padding({ left: Skin.inset, right: Skin.inset, top: 12, bottom: 14 })
   }
 
   /** 统计行 + 状态行：数量常显，状态只留最近一次操作的结果 */
@@ -1043,8 +906,8 @@ struct Cards {
             .fontSize(12)
             .fontColor(Skin.textSub)
           Blank()
-          Text('点一下切换')
-            .fontSize(10)
+          Text('轻触卡片切换角色')
+            .fontSize(12)
             .fontColor(Skin.textFaint)
         }
         .width('100%')
@@ -1083,22 +946,24 @@ struct Cards {
       .borderRadius(18)
 
       Text('还没有角色卡')
-        .fontSize(14)
+        .fontSize(17)
         .fontWeight(FontWeight.Medium)
         .fontColor(Skin.textMain)
         .margin({ top: 14 })
 
-      Text('点右上角 ＋ 导入 .zip；或把 .lcard 放进资源目录的 cards/ 后同步')
-        .fontSize(11)
+      Text('从右上角导入 ZIP，或打开角色卡库选择 .lcard 文件。')
+        .fontSize(13)
         .fontColor(Skin.textDim)
         .textAlign(TextAlign.Center)
-        .maxLines(2)
-        .margin({ top: 6 })
-        .padding({ left: 24, right: 24 })
+        .maxLines(3)
+        .margin({ top: 8 })
+        .padding({ left: 18, right: 18 })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Center)
-    .padding({ top: 40, bottom: 28 })
+    .padding({ top: 28, bottom: 28 })
+    .backgroundColor(Skin.field)
+    .borderRadius(Skin.rCard)
   }
 
   /**
@@ -1118,160 +983,125 @@ struct Cards {
   CardsGrid() {
     GridRow({
       columns: 12,
-      gutter: { x: 10, y: 10 },
+      gutter: { x: 14, y: 12 },
       breakpoints: { value: ['600vp'] }
     }) {
-      ForEach(this.list, (c: CardInfo) => {
+      ForEach(this.list, (c: CardTileData) => {
         GridCol({ span: { xs: 12, sm: 6, md: 6, lg: 6, xl: 6, xxl: 6 } }) {
           this.CardTile(c)
         }
-        // key 里带上「是否当前卡」：切卡后强制重建这一行，
-        // 不依赖列表 diff 去猜哪个边框/角标该换（PersonaEdit 里踩过同样的坑）
-      }, (c: CardInfo) => c.id + '|' + (c.id === this.activeId ? 'on' : 'off'))
+      }, (c: CardTileData) => c.key)
     }
     .width('100%')
     
   }
 
-  /**
-   * 一张角色卡。
-   *
-   * 信息层级（从强到弱）：色块头像 → 名字 → 使用中角标 → 副标题 → 能力标签。
-   * 交互：整行点击 = 切换；行尾小图标 = 删除（只有用户卡才有）。
-   * 当前卡三重标记：左侧 3vp 主色条 + 深绿底 + 「使用中」角标 —— 不用点开就知道在用谁。
-   */
+  /** 切换、删除、外观绑定分开命中，不依赖事件冒泡顺序。 */
   @Builder
-  CardTile(c: CardInfo) {
+  CardTile(c: CardTileData) {
     Column() {
       Row() {
-        // 头像：没有缩略图就用名字首字 + 稳定散列的色块。
-        // 为什么不做图片缩略图：卡里的 live2d 目录要真加载才知道长什么样，
-        // 这里只读 meta.json（listAll 已经读过一次），不能再为每张卡开图 —— 会拖慢进页。
-        Stack() {
-          Text(this.initialsOf(c.name))
-            .fontSize(17)
+        Row({ space: 12 }) {
+          Text(c.initials)
+            .fontSize(18)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.tintOf(c.name).fg)
-            .maxLines(1)
-        }
-        .width(46)
-        .height(46)
-        .alignContent(Alignment.Center)
-        .backgroundColor(this.tintOf(c.name).bg)
-        .borderRadius(Skin.rTile)
-
-        Column() {
-          Row() {
-            Text(c.name)
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Skin.textMain)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-
-            if (c.id === this.activeId) {
-              Text('使用中')
-                .fontSize(9)
-                .fontColor(Skin.onAccent)
-                .backgroundColor(Skin.accent)
-                .borderRadius(Skin.rPill)
-                .padding({ left: 5, right: 5, top: 2, bottom: 2 })
-                .margin({ left: 6 })
+            .fontColor(c.tint.fg)
+            .width(46)
+            .height(46)
+            .textAlign(TextAlign.Center)
+            .backgroundColor(c.tint.bg)
+            .borderRadius(Skin.rTile)
+          Column({ space: 4 }) {
+            Row() {
+              Text(c.name)
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Skin.textMain)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              if (c.active) {
+                Text('使用中')
+                  .fontSize(11)
+                  .fontColor(Skin.onAccent)
+                  .backgroundColor(Skin.accent)
+                  .borderRadius(8)
+                  .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                  .margin({ left: 6 })
+              }
             }
-            if (c.fromRoot) {
-              // 公共目录来的卡：源 zip 在 Download/com.livetts.app/cards/ 里，删的只是 App 内副本
-              Text('公共目录')
-                .fontSize(9)
-                .fontColor(Skin.textSub)
-                .backgroundColor(Skin.line)
-                .borderRadius(Skin.rPill)
-                .padding({ left: 5, right: 5, top: 2, bottom: 2 })
-                .margin({ left: 6 })
-            }
-          }
-          .width('100%')
-
-          if (c.subtitle.length > 0) {
-            Text(c.subtitle)
-              .fontSize(11)
-              .fontColor(Skin.textSub)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-              .margin({ top: 3 })
-          }
-
-          // 读不到卡结构（!ok）时 detail 里是**真实错误原因**，必须原样显示且变色，
-          // 不能和正常卡的能力标签混成一样的灰。
-          Text(c.ok ? this.capabilityLine(c) : c.detail)
-            .fontSize(10)
-            .fontColor(this.capabilityColor(c))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
-            .margin({ top: 2 })
+            if (c.subtitle.length > 0) {
+              Text(c.subtitle)
+                .fontSize(12)
+                .fontColor(Skin.textSub)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            Text(c.capability)
+              .fontSize(12)
+              .fontColor(c.capabilityColor)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
         }
-        .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
-        .margin({ left: 12 })
-
-        // 删除：列表里出现的**永远是用户卡**（2026-12-12 起 App 不内置任何角色卡，
-        // 所以原来那层 `if (!c.builtin)` 判断恒为真，已去掉）。
-        // 刻意做小、做暗 —— 它不是主线操作，但误触代价很高；
-        // 点完的结果（含「源文件仍在资源目录」这种提示）由状态行如实显示。
-        Stack() {
-          Text('×')
-            .fontSize(16)
-            .fontColor(Skin.textFaint)
-        }
-        .width(28)
-        .height(28)
-        .alignContent(Alignment.Center)
-        .borderRadius(14)
-        .margin({ left: 6 })
+        .padding({ left: 14, top: 15, bottom: 14 })
         .onClick(() => {
-          this.removeCard(c);
+          const card: CardInfo | undefined = this.cardsById.get(c.id);
+          if (card !== undefined) {
+            this.useCard(card);
+          }
         })
+        Button('×')
+          .width(44)
+          .height(44)
+          .fontSize(20)
+          .fontColor(Skin.textDim)
+          .backgroundColor(AppColors.systemBarBg)
+          .accessibilityText('移除' + c.name)
+          .onClick(() => {
+            this.confirmRemove(c);
+          })
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
-      // 内容区 = 切卡（整行可点）
-      .padding({ left: 13, right: 9, top: 12, bottom: 6 })
-      .onClick(() => {
-        this.useCard(c);
-      })
-
-      // 卡 v3：外观绑定行（独立可点，不与切卡嵌套；本 SDK 的 ClickEvent 没有 stopPropagation）。
-      // 没有绑定也没有 3D 时显示「未绑定外观」，不崩，也不阻塞切卡。
-      Row() {
-        Text(this.appearanceLine(c))
-          .fontSize(10)
-          .fontColor(this.appearanceColor(c))
-          .maxLines(1)
+      .alignItems(VerticalAlign.Top)
+      Divider().color(Skin.line)
+      Row({ space: 8 }) {
+        if (c.fromRoot) {
+          Text('公共目录')
+            .fontSize(11)
+            .fontColor(Skin.textSub)
+            .backgroundColor(Skin.line)
+            .borderRadius(6)
+            .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+        }
+        Text(c.appearance)
+          .fontSize(12)
+          .fontColor(c.appearanceColor)
+          .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         Text('外观绑定 ›')
-          .fontSize(10)
-          .fontColor(Skin.textSub)
-          .margin({ left: 8 })
+          .fontSize(12)
+          .fontColor(Skin.accent)
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ left: 13, right: 11, top: 4, bottom: 11 })
+      .constraintSize({ minHeight: 44 })
+      .padding({ left: 14, right: 14, top: 8, bottom: 8 })
       .onClick(() => {
-        this.openBind(c);
+        const card: CardInfo | undefined = this.cardsById.get(c.id);
+        if (card !== undefined) {
+          this.openBind(card);
+        }
       })
     }
     .width('100%')
-    .backgroundColor(c.id === this.activeId ? Skin.panelActive : Skin.panel)
+    .backgroundColor(c.active ? Skin.panelActive : Skin.panel)
     .borderRadius(Skin.rCard)
-    // 左侧强调条：两种状态都占 3vp，非当前卡用底色填充（= 看不见），
-    // 这样切换时文字不会横向跳一下。
-    .border({
-      width: { left: 3 },
-      color: { left: c.id === this.activeId ? Skin.accent : Skin.panel }
-    })
+    .border({ width: 1, color: c.active ? Skin.accent : Skin.line })
   }
 
   /**
@@ -1286,6 +1116,12 @@ struct Cards {
   @Builder
   EntryTiles() {
     Column({ space: 10 }) {
+      Text('角色与助手')
+        .width('100%')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Skin.textMain)
+        .margin({ top: 10, bottom: 2 })
       Row({ space: 10 }) {
         this.EntryTile('人格设置', '改人设文本', Skin.accent, 'pages/PersonaEdit')
         this.EntryTile('人格模型', '选 .gguf 模型', Skin.accent, 'pages/ModelPicker')
@@ -1305,6 +1141,13 @@ struct Cards {
         this.EntryTile('记忆与日记', '她的心情 / 记忆管理', Skin.gold, 'back:memory')
       }
       .width('100%')
+
+      Text('模型与服务')
+        .width('100%')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Skin.textMain)
+        .margin({ top: 10, bottom: 2 })
 
       // 推理方式（本地 / 联网）：设置项入口 → pages/ModeSettings。
       // 商店版（local flavor）只显示「纯本地模式」，且设置页里没有切换/联网入口。
@@ -1341,7 +1184,7 @@ struct Cards {
   @Builder
   EntryTile(title: string, hint: string, tint: string, url: string) {
     Row() {
-      // 3vp 竖条：和卡片左侧强调条同一套语言，让这两块看起来是「同族」的入口
+      // 色条区分常用入口。
       Divider()
         .vertical(true)
         .height(26)
@@ -1350,11 +1193,13 @@ struct Cards {
 
       Column() {
         Text(title)
-          .fontSize(13)
+          .fontSize(14)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Medium)
           .fontColor(Skin.textMain)
         Text(hint)
-          .fontSize(10)
+          .fontSize(12)
           .fontColor(Skin.textDim)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1370,7 +1215,7 @@ struct Cards {
     }
     .layoutWeight(1)
     .alignItems(VerticalAlign.Center)
-    .padding({ left: 12, right: 10, top: 10, bottom: 10 })
+    .padding({ left: 12, right: 10, top: 14, bottom: 14 })
     .backgroundColor(Skin.panel)
     .borderRadius(Skin.rTile)
     .onClick(() => {
@@ -1841,7 +1686,7 @@ struct Cards {
               .fontColor(Skin.textMain)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(this.currentBindingText())
+            Text(this.sheetSummary)
               .fontSize(11)
               .fontColor(Skin.textSub)
               .maxLines(2)
@@ -1918,7 +1763,7 @@ struct Cards {
         }
 
         Row() {
-          if (this.bindCardId.length > 0 && this.hasBindingFor(this.bindCardId)) {
+          if (this.bindCardId.length > 0 && this.sheetModelId.length > 0) {
             Text('解除绑定')
               .fontSize(12)
               .fontColor(Skin.danger)
@@ -1967,7 +1812,7 @@ struct Cards {
               .padding({ left: 5, right: 5, top: 2, bottom: 2 })
               .margin({ left: 6 })
           }
-          if (this.isBoundTo(this.bindCardId, modelId)) {
+          if (this.sheetModelId === modelId) {
             Text('当前绑定')
               .fontSize(9)
               .fontColor(Skin.accent)

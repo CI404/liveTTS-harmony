@@ -1,3 +1,4 @@
+import BuildProfile from 'entry/BuildProfile';
 import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 
@@ -16,12 +17,10 @@ import { util } from '@kit.ArkTS';
  *  - 没有可用的外部事件注入手段（无 USB socket、无广播接收需求），
  *    1.5s 轮询是成本最低且不会误触发的做法。
  *
- * ⚠️ 上架前删掉：把调用处（Index.boot 里的 DebugInbox.start）注释掉即可，
- * 并在 module.json5 里确认没有多余权限。常量 DEBUG_ENABLED 也一并改 false。
+ * 只允许调试构建启动；页面隐藏后释放定时器和捕获的页面引用。
  */
 export class DebugInbox {
-  /** 上架前改成 false（或者直接删掉调用处） */
-  static readonly DEBUG_ENABLED: boolean = true;
+  static readonly DEBUG_ENABLED: boolean = BuildProfile.DEBUG;
 
   private static path: string = '';
   private static timer: number = -1;

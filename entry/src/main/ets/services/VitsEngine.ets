@@ -85,7 +85,17 @@ export class VitsEngine {
   /** 常驻的音频渲染器（每次播放新建会泄漏，实测两次后卡死） */
   private renderer: audio.AudioRenderer | null = null;
   /** 串行化播放，避免两次播放在同一个 renderer 上交错 */
-  private playLock: boolean = false;
+  private playbackTail: Promise<void> = Promise.resolve();
+  private synthesizing: boolean = false;
+
+  /** FIFO 覆盖创建、写入、销毁。先占位再 await，避免两个首播各建一个 renderer。 */
+  private async acquirePlayback(): Promise<() => void> {
+    const previous = this.playbackTail;
+    let unlock: () => void = () => {};
+    this.playbackTail = new Promise<void>((resolve: () => void) => { unlock = resolve; });
+    await previous;
+    return unlock;
+  }
   /**
    * 播放代次：每次 interrupt() 自增。正在等待「播完」或写循环中的 play 看到代次变化
    * 立即收尾（Promise resolve / onComplete(interrupted=true)），用于切卡/切后台/手动停。
@@ -456,6 +466,35 @@ export class VitsEngine {
   async synth(ids: number[], durations: number[] | null, speakerId: number = 0,
               lengthScale: number = 1.0, noiseScale: number = 0.667,
               onStage: ((s: string) => void) | null = null): Promise<SynthResult> {
+    // UI 超时不等于 native predict 结束。只有原任务 settle 才能再次使用相同张量。
+    if (this.synthesizing) {
+      throw new Error('语音引擎仍在处理上一句，请稍后重试');
+    }
+    this.synthesizing = true;
+    try {
+      return await this.synthImpl(ids, durations, speakerId, lengthScale, noiseScale, onStage);
+    } finally {
+      this.synthesizing = false;
+    }
+  }
+
+  async synthWithTimeout(ids: number[], speakerId: number, timeoutMs: number): Promise<SynthResult> {
+    let timer: number = -1;
+    try {
+      return await Promise.race([
+        this.synth(ids, null, speakerId),
+        new Promise<SynthResult>((_: (value: SynthResult) => void, reject: (err: Error) => void) => {
+          timer = setTimeout(() => reject(new Error('synth timeout')), timeoutMs);
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async synthImpl(ids: number[], durations: number[] | null, speakerId: number = 0,
+              lengthScale: number = 1.0, noiseScale: number = 0.667,
+              onStage: ((s: string) => void) | null = null): Promise<SynthResult> {
     if (!this.ready || this.meta === null || this.t2d === null || this.m2w === null) {
       throw new Error('推理器未加载');
     }
@@ -691,34 +730,37 @@ export class VitsEngine {
              onComplete?: (interrupted: boolean) => void): Promise<void> {
     const myGen: number = this.playGen;
     const srcRate: number = this.meta === null ? 22050 : this.meta.sample_rate;
-    const opts: audio.AudioRendererOptions = {
-      streamInfo: {
-        samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_48000,
-        channels: audio.AudioChannel.CHANNEL_1,
-        sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
-        encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
-      },
-      rendererInfo: {
-        usage: audio.StreamUsage.STREAM_USAGE_VOICE_ASSISTANT,
-        rendererFlags: 0
-      }
-    };
-    // 复用同一个 renderer：每次 create/stop/release 会在第二次就挂住（实测）
-    if (this.renderer === null) {
-      this.renderer = await audio.createAudioRenderer(opts);
-      await this.renderer.start();
-    }
-    const renderer: audio.AudioRenderer = this.renderer;
-
-    // 串行化：并发写同一个 renderer 会让状态机错乱
-    while (this.playLock) {
-      await new Promise<void>((r: () => void) => setTimeout(r, 20));
-    }
-    this.playLock = true;
+    const unlock = await this.acquirePlayback();
     let interrupted: boolean = false;
     try {
-      // interrupt() 可能刚排了 flush：等清空缓冲后再写，避免旧/新音频交错
       await this.flushChain;
+      if (myGen !== this.playGen) {
+        interrupted = true;
+        return;
+      }
+      if (this.renderer === null) {
+        const opts: audio.AudioRendererOptions = {
+          streamInfo: {
+            samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_48000,
+            channels: audio.AudioChannel.CHANNEL_1,
+            sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+            encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+          },
+          rendererInfo: {
+            usage: audio.StreamUsage.STREAM_USAGE_VOICE_ASSISTANT,
+            rendererFlags: 0
+          }
+        };
+        const created = await audio.createAudioRenderer(opts);
+        try {
+          await created.start();
+        } catch (e) {
+          try { await created.release(); } catch (ignored) {}
+          throw new Error((e as Error).message);
+        }
+        this.renderer = created;
+      }
+      const renderer: audio.AudioRenderer = this.renderer;
       if (myGen !== this.playGen) {
         interrupted = true;
         return;
@@ -734,7 +776,14 @@ export class VitsEngine {
           interrupted = true;
           return;
         }
-        await renderer.write(block);
+        let offset: number = 0;
+        while (offset < block.byteLength && myGen === this.playGen) {
+          const bytes: number = await renderer.write(offset === 0 ? block : block.slice(offset));
+          if (bytes <= 0 || bytes > block.byteLength - offset) {
+            throw new Error('音频输出写入失败');
+          }
+          offset += bytes;
+        }
         if (myGen !== this.playGen) {
           interrupted = true;
           return;
@@ -783,7 +832,7 @@ export class VitsEngine {
         throw new Error(msg);
       }
     } finally {
-      this.playLock = false;
+      unlock();
       if (onComplete !== undefined) {
         try {
           onComplete(interrupted);
@@ -795,14 +844,17 @@ export class VitsEngine {
   /** 释放音频渲染器（页面销毁时调用） */
   async releaseAudio(): Promise<void> {
     this.interrupt();
-    if (this.renderer !== null) {
-      try {
-        await this.renderer.stop();
-      } catch (e) { /* 忽略 */ }
-      try {
-        await this.renderer.release();
-      } catch (e) { /* 忽略 */ }
+    const unlock = await this.acquirePlayback();
+    try {
+      await this.flushChain;
+      const r = this.renderer;
       this.renderer = null;
+      if (r !== null) {
+        try { await r.stop(); } catch (e) {}
+        try { await r.release(); } catch (e) {}
+      }
+    } finally {
+      unlock();
     }
   }
 }

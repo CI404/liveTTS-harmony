@@ -54,8 +54,10 @@ LiveTTS 让角色在手机上离线完成「对话 → 语音 → 口型/表情/
 - **HarmonyOS SDK API 26**（`compatibleSdkVersion` / `targetSdkVersion` 均为 `26.0.0`）与 DevEco Studio（含 hvigor、Node、JDK、`hap-sign-tool`、`hdc`）。
 - Windows + PowerShell（仓库脚本按 Windows 编写；默认假定 DevEco 安装在 `C:\Program Files\Huawei\DevEco Studio`，不同则改 `_tools/build.ps1` 顶部变量）。
 - Node 20+（`engine/` 测试与引擎 bundle 构建）；重建 G2P 词典另需 Python 3.10+ 与依赖（见 [`_tools/g2p/README.md`](_tools/g2p/README.md)）。
-- 可选：语音播放分块/口型包络回归（Node 24+，使用 `stripTypeScriptTypes`）——在仓库根执行 `node _tools/verify-playback-pcm.mjs`
-  （对 8 种采样率的 80 组输入逐字节比对旧实现，并检查打断/flush/重播）。
+- 可选：回归测试（Node 24+，使用 `stripTypeScriptTypes`）——在仓库根执行：
+  - `node _tools/verify-playback-pcm.mjs`：语音播放分块/口型包络（对 8 种采样率的 80 组输入逐字节比对旧实现，并检查打断/flush/重播）。
+  - `node _tools/verify-stability.mjs`：语音输入状态机、合成超时/并发播放、文件拷贝与人格模型原子导入、云端 SSE/货币/算式解析、卡片自动同步。
+  - `node _tools/verify-card-tiles.mjs`：卡片列表展示快照、绑定读取次数与库同步索引。
 
 ## 构建
 

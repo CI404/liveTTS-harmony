@@ -132,6 +132,7 @@ export class Live2DMatch {
 
 /** 一次库同步（扫描 + 写 models.json + 合并 bindings.json + 自动匹配）的结果 */
 export class Live2DSyncResult {
+  modelNames: Map<string, string> = new Map<string, string>();
   models: Live2DModelInfo[] = [];
   rootRef: string = '';
   modelsWritten: boolean = false;
@@ -907,7 +908,7 @@ export class Live2DLibrary {
    *
    * 幂等、可重复调用；全程不抛（调用方也可再 try/catch）。返回摘要给 UI/diag。
    */
-  static sync(filesDir: string, cards: CardManager): Live2DSyncResult {
+  static sync(filesDir: string, cards: CardManager, snapshot?: CardInfo[]): Live2DSyncResult {
     const out: Live2DSyncResult = new Live2DSyncResult();
     const rootRef: string = Live2DLibrary.resolveRootRef(filesDir, cards.getRootUri());
     out.rootRef = rootRef;
@@ -917,6 +918,12 @@ export class Live2DLibrary {
     }
     const models: Live2DModelInfo[] = Live2DLibrary.scanModels(filesDir, cards.getRootUri());
     out.models = models;
+    // 与 findModel 保持相同的首次命中语义。校验绑定和显示名称共用索引。
+    for (const model of models) {
+      if (!out.modelNames.has(model.modelId)) {
+        out.modelNames.set(model.modelId, model.name.length > 0 ? model.name : model.modelId);
+      }
+    }
     out.modelsWritten = Live2DLibrary.writeModelsManifest(rootRef, models);
 
     // 1) 打包器 / 用户 bindings.json → index.avatarBinding（用户选择优先）
@@ -930,7 +937,7 @@ export class Live2DLibrary {
         continue;
       }
       // 模型不在库里（还没拷进来 / 名字写错）→ 不合并悬空绑定
-      if (Live2DLibrary.findModel(models, b.modelId) === null) {
+      if (!out.modelNames.has(b.modelId)) {
         continue;
       }
       valid.set(incIds[i], b);
@@ -938,7 +945,8 @@ export class Live2DLibrary {
     out.bindingsMerged = cards.mergeAvatarBindings(valid);
 
     // 2) 自动匹配：只给「没有既有绑定 + 有 hint + 没有内嵌外观/3D + 没被拒绝过」的卡
-    const all: CardInfo[] = cards.listAll();
+    // 仅复用调用方在本次同步调用链中刚读取的卡片，单独同步仍读盘。
+    const all: CardInfo[] = snapshot ?? cards.listAll();
     for (let i = 0; i < all.length; i++) {
       const card: CardInfo = all[i];
       if (!card.hasLive2dHint() || card.isPmx() || card.live2d.length > 0) {

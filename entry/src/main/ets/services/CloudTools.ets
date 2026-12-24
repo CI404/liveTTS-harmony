@@ -1,3 +1,5 @@
+import { CurrencyCatalog } from './CurrencyCatalog';
+import { evalExpression } from './CalcParser';
 /**
  * 联网智能工具层（CloudTools）—— **仅联网版（cloud flavor）+ 联网模式可用**。
  *
@@ -738,14 +740,8 @@ const TOOL_SPECS: CloudToolSpec[] = [
   }
 ];
 
-// 货币别名（长词在前，避免「日元」被拆成「日」；不收录单字「元」以免误判）
-const CURRENCY_PATTERN: string =
-  '人民币|人民幣|RMB|CNY|美元|美金|USD|日元|日币|日幣|JPY|円|欧元|歐元|EUR|英镑|英鎊|GBP|' +
-  '港币|港元|港幣|HKD|韩元|韓元|韩币|韓幣|KRW|新台币|新臺幣|台币|台幣|TWD|' +
-  '澳大利亚元|澳元|AUD|加拿大元|加元|CAD|新加坡元|新币|SGD|瑞士法郎|CHF|泰铢|泰銖|THB|' +
-  '卢布|盧布|RUB|印度卢比|INR|林吉特|MYR|越南盾|VND|印尼盾|IDR|菲律宾比索|PHP|新西兰元|NZD|' +
-  '瑞典克朗|SEK|挪威克朗|NOK|丹麦克朗|DKK|波兰兹罗提|PLN|土耳其里拉|TRY|南非兰特|ZAR|' +
-  '墨西哥比索|MXN|巴西雷亚尔|BRL|沙特里亚尔|SAR|阿联酋迪拉姆|AED';
+const currencies: CurrencyCatalog = new CurrencyCatalog();
+const CURRENCY_PATTERN: string = currencies.pattern;
 
 // 单位定义：factor = 相对该 kind 基准单位的倍率
 // （length=米、weight=千克、volume=升、speed=米/秒；temp 的 factor 占位，单独按公式换算）
@@ -791,149 +787,6 @@ function buildUnitAliasPattern(): string {
 
 const UNIT_ALIAS_PATTERN: string = buildUnitAliasPattern();
 const UNIT_TRIGGER: string = '等于|等於|换算成|换算为|转换为|轉換為|换成|換成|转成|轉成|变成|变为|转为|是|=|to|→|->';
-
-// ============================================================================
-// 算式解析（递归下降；只接受数字 + - * / ( ) . %，不使用 eval）
-// ============================================================================
-
-class CalcParser {
-  private s: string = '';
-  private i: number = 0;
-  private bad: boolean = false;
-
-  constructor(s: string) {
-    this.s = s;
-  }
-
-  parse(): number {
-    this.i = 0;
-    this.bad = false;
-    const v: number = this.expr();
-    this.skipSpace();
-    if (this.bad || this.i !== this.s.length || !Number.isFinite(v)) {
-      this.bad = true;
-      return NaN;
-    }
-    return v;
-  }
-
-  private skipSpace(): void {
-    while (this.i < this.s.length && this.s.charAt(this.i) === ' ') {
-      this.i++;
-    }
-  }
-
-  private peek(): string {
-    return this.i < this.s.length ? this.s.charAt(this.i) : '';
-  }
-
-  private expr(): number {
-    let v: number = this.term();
-    while (!this.bad) {
-      this.skipSpace();
-      const c: string = this.peek();
-      if (c === '+') {
-        this.i++;
-        v += this.term();
-      } else if (c === '-') {
-        this.i++;
-        v -= this.term();
-      } else {
-        break;
-      }
-    }
-    return v;
-  }
-
-  private term(): number {
-    let v: number = this.factor();
-    while (!this.bad) {
-      this.skipSpace();
-      const c: string = this.peek();
-      if (c === '*') {
-        this.i++;
-        v *= this.factor();
-      } else if (c === '/') {
-        this.i++;
-        const d: number = this.factor();
-        if (this.bad || d === 0) {
-          this.bad = true;
-          return 0;
-        }
-        v /= d;
-      } else {
-        break;
-      }
-    }
-    return v;
-  }
-
-  private factor(): number {
-    this.skipSpace();
-    const c: string = this.peek();
-    if (c === '+') {
-      this.i++;
-      return this.factor();
-    }
-    if (c === '-') {
-      this.i++;
-      return -this.factor();
-    }
-    if (c === '(') {
-      this.i++;
-      const v: number = this.expr();
-      this.skipSpace();
-      if (this.peek() !== ')') {
-        this.bad = true;
-        return 0;
-      }
-      this.i++;
-      return this.percentTail(v);
-    }
-    const start: number = this.i;
-    let dots: number = 0;
-    while (this.i < this.s.length) {
-      const ch: string = this.s.charAt(this.i);
-      if (ch >= '0' && ch <= '9') {
-        this.i++;
-      } else if (ch === '.') {
-        dots++;
-        if (dots > 1) {
-          this.bad = true;
-          return 0;
-        }
-        this.i++;
-      } else {
-        break;
-      }
-    }
-    if (this.i === start) {
-      this.bad = true;
-      return 0;
-    }
-    const num: number = Number(this.s.substring(start, this.i));
-    if (!Number.isFinite(num)) {
-      this.bad = true;
-      return 0;
-    }
-    return this.percentTail(num);
-  }
-
-  private percentTail(v: number): number {
-    this.skipSpace();
-    if (this.peek() === '%') {
-      this.i++;
-      return v / 100;
-    }
-    return v;
-  }
-}
-
-function evalExpression(expr: string): number {
-  const p: CalcParser = new CalcParser(expr);
-  const v: number = p.parse();
-  return Number.isFinite(v) ? v : NaN;
-}
 
 // ============================================================================
 // CloudTools
@@ -1608,7 +1461,7 @@ export class CloudTools {
     const re: RegExp = new RegExp('(' + CURRENCY_PATTERN + ')', 'gi');
     let m: RegExpExecArray | null = re.exec(t);
     while (m !== null) {
-      const code: string = CloudTools.currencyCode(m[1]);
+      const code: string = currencies.code(m[1]);
       if (code.length > 0 && codes.indexOf(code) < 0) {
         codes.push(code);
       }
@@ -1635,195 +1488,6 @@ export class CloudTools {
       }
     }
     return { amount: amount, from: from, to: to };
-  }
-
-  private static currencyCode(token: string): string {
-    const up: string = token.toUpperCase();
-    if (token === '人民币' || token === '人民幣' || up === 'RMB' || up === 'CNY') {
-      return 'CNY';
-    }
-    if (token === '美元' || token === '美金' || up === 'USD') {
-      return 'USD';
-    }
-    if (token === '日元' || token === '日币' || token === '日幣' || up === 'JPY' || token === '円') {
-      return 'JPY';
-    }
-    if (token === '欧元' || token === '歐元' || up === 'EUR') {
-      return 'EUR';
-    }
-    if (token === '英镑' || token === '英鎊' || up === 'GBP') {
-      return 'GBP';
-    }
-    if (token === '港币' || token === '港元' || token === '港幣' || up === 'HKD') {
-      return 'HKD';
-    }
-    if (token === '韩元' || token === '韓元' || token === '韩币' || token === '韓幣' || up === 'KRW') {
-      return 'KRW';
-    }
-    if (token === '新台币' || token === '新臺幣' || token === '台币' || token === '台幣' || up === 'TWD') {
-      return 'TWD';
-    }
-    if (token === '澳元' || token === '澳大利亚元' || up === 'AUD') {
-      return 'AUD';
-    }
-    if (token === '加元' || token === '加拿大元' || up === 'CAD') {
-      return 'CAD';
-    }
-    if (token === '新加坡元' || token === '新币' || up === 'SGD') {
-      return 'SGD';
-    }
-    if (token === '瑞士法郎' || up === 'CHF') {
-      return 'CHF';
-    }
-    if (token === '泰铢' || token === '泰銖' || up === 'THB') {
-      return 'THB';
-    }
-    if (token === '卢布' || token === '盧布' || up === 'RUB') {
-      return 'RUB';
-    }
-    if (token === '印度卢比' || up === 'INR') {
-      return 'INR';
-    }
-    if (token === '林吉特' || up === 'MYR') {
-      return 'MYR';
-    }
-    if (token === '越南盾' || up === 'VND') {
-      return 'VND';
-    }
-    if (token === '印尼盾' || up === 'IDR') {
-      return 'IDR';
-    }
-    if (token === '菲律宾比索' || up === 'PHP') {
-      return 'PHP';
-    }
-    if (token === '新西兰元' || up === 'NZD') {
-      return 'NZD';
-    }
-    if (token === '瑞典克朗' || up === 'SEK') {
-      return 'SEK';
-    }
-    if (token === '挪威克朗' || up === 'NOK') {
-      return 'NOK';
-    }
-    if (token === '丹麦克朗' || up === 'DKK') {
-      return 'DKK';
-    }
-    if (token === '波兰兹罗提' || up === 'PLN') {
-      return 'PLN';
-    }
-    if (token === '土耳其里拉' || up === 'TRY') {
-      return 'TRY';
-    }
-    if (token === '南非兰特' || up === 'ZAR') {
-      return 'ZAR';
-    }
-    if (token === '墨西哥比索' || up === 'MXN') {
-      return 'MXN';
-    }
-    if (token === '巴西雷亚尔' || up === 'BRL') {
-      return 'BRL';
-    }
-    if (token === '沙特里亚尔' || up === 'SAR') {
-      return 'SAR';
-    }
-    if (token === '阿联酋迪拉姆' || up === 'AED') {
-      return 'AED';
-    }
-    return up;
-  }
-
-  private static currencyZh(code: string): string {
-    if (code === 'CNY') {
-      return '人民币';
-    }
-    if (code === 'USD') {
-      return '美元';
-    }
-    if (code === 'JPY') {
-      return '日元';
-    }
-    if (code === 'EUR') {
-      return '欧元';
-    }
-    if (code === 'GBP') {
-      return '英镑';
-    }
-    if (code === 'HKD') {
-      return '港币';
-    }
-    if (code === 'KRW') {
-      return '韩元';
-    }
-    if (code === 'TWD') {
-      return '新台币';
-    }
-    if (code === 'AUD') {
-      return '澳元';
-    }
-    if (code === 'CAD') {
-      return '加元';
-    }
-    if (code === 'SGD') {
-      return '新加坡元';
-    }
-    if (code === 'CHF') {
-      return '瑞士法郎';
-    }
-    if (code === 'THB') {
-      return '泰铢';
-    }
-    if (code === 'RUB') {
-      return '卢布';
-    }
-    if (code === 'INR') {
-      return '印度卢比';
-    }
-    if (code === 'MYR') {
-      return '林吉特';
-    }
-    if (code === 'VND') {
-      return '越南盾';
-    }
-    if (code === 'IDR') {
-      return '印尼盾';
-    }
-    if (code === 'PHP') {
-      return '菲律宾比索';
-    }
-    if (code === 'NZD') {
-      return '新西兰元';
-    }
-    if (code === 'SEK') {
-      return '瑞典克朗';
-    }
-    if (code === 'NOK') {
-      return '挪威克朗';
-    }
-    if (code === 'DKK') {
-      return '丹麦克朗';
-    }
-    if (code === 'PLN') {
-      return '波兰兹罗提';
-    }
-    if (code === 'TRY') {
-      return '土耳其里拉';
-    }
-    if (code === 'ZAR') {
-      return '南非兰特';
-    }
-    if (code === 'MXN') {
-      return '墨西哥比索';
-    }
-    if (code === 'BRL') {
-      return '巴西雷亚尔';
-    }
-    if (code === 'SAR') {
-      return '沙特里亚尔';
-    }
-    if (code === 'AED') {
-      return '阿联酋迪拉姆';
-    }
-    return code;
   }
 
   private static findUnit(token: string): UnitDef | null {
@@ -3399,8 +3063,8 @@ export class CloudTools {
     const amountText: string = trimDec(parsed.amount, 2);
     const resultText: string = trimDec(converted, converted >= 100 ? 2 : (converted >= 1 ? 4 : 6));
     const rateText: string = trimDec(rate, rate >= 100 ? 2 : (rate >= 1 ? 4 : 6));
-    const zh: string = amountText + ' ' + CloudTools.currencyZh(from) + ' ≈ ' + resultText + ' '
-      + CloudTools.currencyZh(to) + '（1 ' + from + ' = ' + rateText + ' ' + to
+    const zh: string = amountText + ' ' + currencies.label(from) + ' ≈ ' + resultText + ' '
+      + currencies.label(to) + '（1 ' + from + ' = ' + rateText + ' ' + to
       + (date.length > 0 ? '；汇率日期 ' + date : '')
       + '；数据来源=海外：Frankfurter / 欧洲央行参考汇率）';
     const summary: string = '数据来源=海外\n货币兑换：' + amountText + ' ' + from + ' = ' + resultText + ' ' + to

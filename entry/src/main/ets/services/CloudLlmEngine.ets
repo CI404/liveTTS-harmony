@@ -1,3 +1,4 @@
+import { CloudSseEvent, CloudSseParser } from './CloudSseParser';
 /**
  * 云端 LLM 引擎（CloudLlmEngine）—— OpenAI 兼容 /chat/completions（SSE 流式）。
  *
@@ -156,11 +157,6 @@ interface CloudRequestPayload {
   messages: CloudChatMessage[];
   stream: boolean;
   tools?: CloudToolDefinition[];
-}
-
-export interface CloudSseEvent {
-  event: string;
-  data: string;
 }
 
 export interface CloudSseDelta {
@@ -626,66 +622,6 @@ export function buildCloudRequestJson(model: string, messages: CloudChatMessage[
     payload.tools = tools;
   }
   return JSON.stringify(payload);
-}
-
-/** 增量 SSE 解析器：按空行切事件，支持 CRLF、多行 data、注释行、event 字段，跨 chunk 缓冲 */
-export class CloudSseParser {
-  private buf: string = '';
-
-  feed(chunk: string): CloudSseEvent[] {
-    this.buf += chunk;
-    this.buf = this.buf.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    const out: CloudSseEvent[] = [];
-    let idx: number = this.buf.indexOf('\n\n');
-    while (idx >= 0) {
-      const block: string = this.buf.substring(0, idx);
-      this.buf = this.buf.substring(idx + 2);
-      const ev: CloudSseEvent | null = CloudSseParser.parseBlock(block);
-      if (ev !== null) {
-        out.push(ev);
-      }
-      idx = this.buf.indexOf('\n\n');
-    }
-    return out;
-  }
-
-  flush(): CloudSseEvent[] {
-    const rest: string = this.buf;
-    this.buf = '';
-    if (rest.trim().length === 0) {
-      return [];
-    }
-    const ev: CloudSseEvent | null = CloudSseParser.parseBlock(rest);
-    return ev === null ? [] : [ev];
-  }
-
-  private static parseBlock(block: string): CloudSseEvent | null {
-    const lines: string[] = block.split('\n');
-    let event: string = 'message';
-    const data: string[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line: string = lines[i];
-      if (line.length === 0) {
-        continue;
-      }
-      if (line.charAt(0) === ':') {
-        continue;
-      }
-      if (line.startsWith('event:')) {
-        event = line.substring(6).trim();
-      } else if (line.startsWith('data:')) {
-        let d: string = line.substring(5);
-        if (d.startsWith(' ')) {
-          d = d.substring(1);
-        }
-        data.push(d);
-      }
-    }
-    if (data.length === 0) {
-      return null;
-    }
-    return { event: event, data: data.join('\n') };
-  }
 }
 
 /** 单个 SSE 事件 → { done, content, error, toolCalls }（[DONE] / delta.content / delta.tool_calls / error） */
@@ -2286,3 +2222,5 @@ export class CloudLlmEngine {
     return runPromise;
   }
 }
+
+export { CloudSseEvent, CloudSseParser };
