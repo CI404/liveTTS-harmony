@@ -4,9 +4,11 @@
 [`engine/docs/`](../engine/docs/README.md)。开发期的设计笔记、QA/RCA、设备证据、发布记录和交接文档**不随公开仓库分发**；
 可执行的入口以仓库根 [`README.md`](../README.md)、`_tools/` 与源码为准。
 
+> 2026-12-25：本仓库只维护并发行 GitHub 版（`cloud`，含 `INTERNET` 与可选联网）；`local` 仅作为代码中的构建形态保留，AppGallery 上架版不再维护。
+
 | 文档 | 内容 |
 |---|---|
-| [`BUILD_FLAVOR.md`](BUILD_FLAVOR.md) | `local` / `cloud` 两种构建形态、签名、Live2D Core 处理与构建命令 |
+| [`BUILD_FLAVOR.md`](BUILD_FLAVOR.md) | `local` / `cloud` 两种构建形态（仅发行 `cloud`）、签名、Live2D Core 处理与构建命令 |
 | [`LCARD_FORMAT.md`](LCARD_FORMAT.md) | `.lcard` v3 角色卡格式：manifest、人格、台词、语音/外观绑定与校验 |
 | [`engine/docs/README.md`](../engine/docs/README.md) | 引擎文档索引：架构、渲染器、Live2D / PMX / glTF / Spine 等后端 |
 

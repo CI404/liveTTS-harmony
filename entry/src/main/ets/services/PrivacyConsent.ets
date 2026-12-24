@@ -20,7 +20,7 @@
  *
  * | 文件 | 内容 | 语义 |
  * |---|---|---|
- * | `privacy_agreed.txt` | 政策版本号，如 `2` | 存在且**版本匹配**才算已同意 |
+ * | `privacy_agreed.txt` | 政策版本号，如 `3` | 存在且**版本匹配**才算已同意 |
  * | `ai_voice_notice.txt` | `1` | 首次 AI 语音提示已经播过 |
  * | `ai_voice_notice_enabled.txt` | `on` / `off` | 用户开关；**文件不存在 = 开** |
  *
@@ -47,10 +47,13 @@ export class PrivacyConsent {
    * 什么时候 +1：政策正文有**实质**变更（新增/减少收集项、改变处理方式、换处理者）时。
    * 2.0 的隐私政策是 v2.0（新增长程记忆 / 状态 / 日记 / 主动问候 / 联网模式说明），
    * 所以这里从 1.0 的 '1' 升到 '2' —— 1.0 用户升级后会重新看到同意闸门。
+   * 2026-12-25 隐私政策 v2.1 / 用户协议 v2.1 改为如实描述 GitHub（cloud）版：
+   * 声明 INTERNET、可选联网模式与联网工具的数据外发范围、内置 Live2D 运行时等，属实质变更，
+   * 因此从 '2' 升到 '3'，已同意 v2.0 的用户升级后会重新看到同意闸门。
    * 只改错别字/排版不用动 —— 否则每次发版都弹一次，用户只会点「同意」不再读。
    * 版本号不匹配时 isAgreed() 返回 false，启动时重新弹窗（见 Index 的隐私闸门）。
    */
-  static readonly POLICY_VERSION: string = '2';
+  static readonly POLICY_VERSION: string = '3';
 
   static readonly AGREED_FILE: string = 'privacy_agreed.txt';
   static readonly VOICE_NOTICE_FILE: string = 'ai_voice_notice.txt';

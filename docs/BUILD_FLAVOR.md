@@ -1,19 +1,20 @@
-# 构建形态：local（上架版）/ cloud（GitHub 版）
+# 构建形态：local（本地形态，不再发行）/ cloud（GitHub 版）
 
 > 开源说明：本仓库**不含** Live2D Cubism Core、证书、密钥、模型权重或角色卡。两种形态共用同一份源码，只是构建开关不同。
 > GitHub Releases 上由维护者构建的 unsigned HAP 是 **cloud** 形态，随该构建产物内置了 Live2D Cubism Core；它不属于本仓库源码，也不在 Apache-2.0 覆盖范围内。
+> **维护状态（2026-12-25）**：只维护并发行 GitHub 版（`cloud`）。`local` 仅作为代码中的构建形态保留，AppGallery 上架版不再维护。
 
 ## 1. 一包两形态
 
 LiveTTS 只有一个应用：同一个包名 `com.livetts.app`、同一个版本号 `2.0.1 / 2000001`。
 `local` 与 `cloud` 是同一工程的两种构建 flavor，**不能同机并存**：后装者会覆盖先装者。
 
-| | 上架版 `local`（默认） | GitHub 版 `cloud` |
+| | 本地形态 `local`（默认） | GitHub 版 `cloud`（发行形态） |
 |---|---|---|
 | 应用名 / label | `LiveTTS`（`$string:app_name`） | 相同 |
 | 包名 `bundleName` | `com.livetts.app` | 相同 |
 | 版本 | `2.0.1` / `2000001` | 相同 |
-| 分发方式 | 应用商店（AppGallery） | GitHub Release / 侧载 |
+| 分发方式 | 仅保留构建形态，不再发行 | GitHub Release / 侧载（唯一发行形态） |
 | `ohos.permission.INTERNET` | **无** | **有** |
 | 云端 LLM / 联网工具 | 无入口、无权限；`Cloud*` 代码被 flavor 门控 | 可在「推理方式」中主动切到联网模式后使用 |
 | Live2D Core | 构建时临时从 HAP 中剔除，不内置 | 构建前需自备 Core；构建时打包进 HAP（见 §3） |
@@ -37,7 +38,8 @@ LiveTTS 只有一个应用：同一个包名 `com.livetts.app`、同一个版本
 
 联网能力只在用户主动选择「联网模式」并同意对应隐私说明后启用；实现见
 `entry/src/main/ets/services/CloudLlmEngine.ets` 与 `CloudTools.ets`（开发期设计笔记不随公开仓库分发）。
-应用内《隐私政策》《用户协议》在 cloud 构建下会追加「联网版补充说明」；`local` 构建只显示本地版正文。
+应用内《隐私政策》《用户协议》随包分发，正文统一按 GitHub（cloud）版口径描述（含 `INTERNET`、可选联网与内置的 2D 运行时），
+2026-12-25 更新为 v2.1；不再追加「联网版补充说明」。
 
 ## 2. 构建
 
@@ -47,10 +49,10 @@ LiveTTS 只有一个应用：同一个包名 `com.livetts.app`、同一个版本
 在仓库根目录执行：
 
 ```powershell
-# 上架版（local，默认）：纯本地、无 INTERNET、不带 Core
+# 本地形态（local，默认，不再发行）：纯本地、无 INTERNET、不带 Core
 powershell -NoProfile -ExecutionPolicy Bypass -File .\_tools\build.ps1 -NoInstall -Flavor local
 
-# GitHub 版（cloud）：含 INTERNET；需先在 rawfile/web/lib 中放好自备 Core（见 §3）
+# GitHub 版（cloud，唯一发行形态）：含 INTERNET；需先在 rawfile/web/lib 中放好自备 Core（见 §3）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\_tools\build.ps1 -NoInstall -Flavor cloud
 
 # 也可用环境变量 BUILD_FLAVOR=local|cloud（默认 local）
@@ -85,8 +87,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\_tools\build.ps1 -NoInstal
 `credentials/release/{release.p12, release.cer, Release-Profile.p7b}`，密码从环境变量 `LIVETTS_RELEASE_KEY_PWD` 读取，
 key alias 默认 `livetts_release`（可用 `LIVETTS_RELEASE_KEY_ALIAS` 或 `-KeyAlias` 覆盖）。
 
-> `hap-sign-tool` 的 profile 必须与包名 `com.livetts.app` 匹配；AppGallery 上架签名应使用 AppGallery Connect 签发的 release Profile。
-> Release 包（release/AppGallery 签名）与 debug 包签名不同，不能直接 `install -r`。
+> `hap-sign-tool` 的 profile 必须与包名 `com.livetts.app` 匹配。
+> Release 包与 debug 包签名不同，不能直接 `install -r`。
 
 ## 3. Live2D Core（自备）
 
